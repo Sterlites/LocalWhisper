@@ -41,8 +41,8 @@
     },
     {
       "path": "native/win-x64/tinyasr.dll",
-      "sha256": "",
-      "size_bytes": 0,
+      "sha256": "f452848503963d8ecb222a502de06189e9f3e03bd9f95a469fc3b8b2ffacdced",
+      "size_bytes": 1314304,
       "required": true,
       "role": "native_runtime_win_x64"
     }
