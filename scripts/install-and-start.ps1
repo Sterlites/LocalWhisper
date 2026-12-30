@@ -121,6 +121,43 @@ function Start-LocalWhisperApp([string]$DotnetExe) {
     Start-ViaDotnetHost -DotnetExe $DotnetExe
 }
 
+function Stop-RunningLocalWhisper {
+    $stoppedAny = $false
+    try {
+        $procs = Get-CimInstance Win32_Process -Filter "Name='dotnet.exe' OR Name='LocalWhisper.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { ($_.Name -eq 'LocalWhisper.exe') -or ($_.CommandLine -like '*LocalWhisper.dll*') }
+        foreach ($proc in $procs) {
+            if ($proc.ProcessId -eq $PID) { continue }
+            Write-Host "[UPDATE] Stopping running LocalWhisper (PID $($proc.ProcessId)) before rebuild..." -ForegroundColor Yellow
+            try {
+                $p = Get-Process -Id $proc.ProcessId -ErrorAction Stop
+                [void]$p.CloseMainWindow()
+                if (-not $p.WaitForExit(1500)) {
+                    Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+                }
+                $stoppedAny = $true
+            } catch { }
+        }
+    } catch { }
+
+    if ($stoppedAny) {
+        $deadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $deadline) {
+            $existing = $null
+            $stillOpen = $false
+            try {
+                if ([System.Threading.Mutex]::TryOpenExisting("Local\LocalWhisperWinD_SingleInstance", [ref]$existing)) {
+                    $existing.Dispose()
+                    $stillOpen = $true
+                }
+            } catch { }
+            if (-not $stillOpen) { break }
+            Start-Sleep -Milliseconds 150
+        }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
 try {
     if ($Uninstall) {
         Write-Host "Removing LocalWhisper shortcuts..." -ForegroundColor Cyan
@@ -163,8 +200,11 @@ try {
     }
 
     if ($needBuild) {
+        $isUpdate = (Test-Path -LiteralPath $AppDll)
+        Stop-RunningLocalWhisper
         if ($Silent) {
-            Show-Alert "LocalWhisper is building for the first time (takes ~10s). Click OK to continue..." "LocalWhisper" "Info"
+            $msg = if ($isUpdate) { "Updating LocalWhisper (rebuilding changed files, ~5s). Click OK to continue..." } else { "LocalWhisper is building for the first time (takes ~10s). Click OK to continue..." }
+            Show-Alert $msg "LocalWhisper" "Info"
         }
         Write-Host "[2/3] Building LocalWhisper.App (Release, win-x64)..." -ForegroundColor Cyan
         & $dn.ExePath build $AppProj -c Release -r win-x64 --no-self-contained -nologo
