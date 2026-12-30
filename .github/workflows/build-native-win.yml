@@ -47,5 +47,5 @@ jobs:
             Write-Host "No native binary changes to commit."
             exit 0
           }
-          git commit -m "chore(native): rebuild tinyasr.dll ($($env:TINYASR_COMMIT.Substring(0, 7)))"
+          git commit -m "chore(native): rebuild tinyasr.dll ($($env:TINYASR_COMMIT.Substring(0, 7))) [skip ci]"
           git push

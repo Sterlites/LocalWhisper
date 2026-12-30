@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test-core:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout LocalWhisper
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run offline unit tests & model manifest verification
+        run: dotnet run --project src/LocalWhisper.Tests/LocalWhisper.Tests.csproj -c Release
+
+      - name: Static air-gap audit
+        run: |
+          if grep -rnE "HttpClient|System\.Net|api\.groq|VpsTunnel|dpapi|gsk_" src/ | grep -v "BytesSentExternal"; then
+            echo "Unexpected network/cloud reference found!"
+            exit 1
+          fi
+          echo "Air-gap static audit passed."
+
+  build-win-app:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout LocalWhisper
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build LocalWhisper.App (win-x64)
+        run: dotnet build src/LocalWhisper.App/LocalWhisper.App.csproj -c Release -r win-x64 --no-self-contained
