@@ -1,6 +1,9 @@
 param(
     [switch]$Install,
     [switch]$StartOnly,
+    [switch]$Stop,
+    [switch]$Restart,
+    [switch]$Status,
     [switch]$Uninstall,
     [switch]$Silent,
     [switch]$NoLaunch,
@@ -46,10 +49,71 @@ function New-Shortcut([string]$LinkPath, [string]$TargetPath, [string]$WorkingDi
     $lnk = $shell.CreateShortcut($LinkPath)
     $lnk.TargetPath = $TargetPath
     $lnk.WorkingDirectory = $WorkingDir
-    $lnk.WindowStyle = 7 # Minimized / unobtrusive
+    $lnk.WindowStyle = 7
     $lnk.Description = $Description
     $lnk.Save()
     Write-Host "[SHORTCUT] $LinkPath" -ForegroundColor Green
+}
+
+function Get-RunningLocalWhisperProcesses {
+    try {
+        return @(Get-CimInstance Win32_Process -Filter "Name='dotnet.exe' OR Name='LocalWhisper.exe'" -ErrorAction SilentlyContinue |
+            Where-Object {
+                ($_.ProcessId -ne $PID) -and (
+                    ($_.Name -eq 'LocalWhisper.exe') -or
+                    ($_.CommandLine -like '*LocalWhisper.dll*')
+                )
+            })
+    } catch {
+        return @()
+    }
+}
+
+function Test-LocalWhisperMutex {
+    try {
+        $existing = $null
+        if ([System.Threading.Mutex]::TryOpenExisting("Local\LocalWhisperWinD_SingleInstance", [ref]$existing)) {
+            $existing.Dispose()
+            return $true
+        }
+    } catch { }
+    return $false
+}
+
+function Stop-RunningLocalWhisper([switch]$Quiet) {
+    $procs = Get-RunningLocalWhisperProcesses
+    $stoppedAny = $false
+
+    foreach ($proc in $procs) {
+        if (-not $Quiet) {
+            Write-Host "[STOP] Stopping LocalWhisper (PID $($proc.ProcessId))..." -ForegroundColor Yellow
+        }
+        try {
+            $p = Get-Process -Id $proc.ProcessId -ErrorAction Stop
+            [void]$p.CloseMainWindow()
+            if (-not $p.WaitForExit(1500)) {
+                Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+            $stoppedAny = $true
+        } catch { }
+    }
+
+    if ($stoppedAny) {
+        $deadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $deadline) {
+            if (-not (Test-LocalWhisperMutex)) { break }
+            Start-Sleep -Milliseconds 150
+        }
+        Start-Sleep -Milliseconds 250
+        if (-not $Quiet) { Write-Host "[STOPPED] LocalWhisper is stopped." -ForegroundColor Green }
+    } elseif (-not $Quiet) {
+        if (Test-LocalWhisperMutex) {
+            Write-Host "[WARN] Mutex is still active, but no matching LocalWhisper process was found. Exit it from the system tray icon." -ForegroundColor Yellow
+        } else {
+            Write-Host "[INFO] LocalWhisper is not currently running." -ForegroundColor DarkGray
+        }
+    }
+    return $stoppedAny
 }
 
 function Test-DotnetReady {
@@ -89,19 +153,14 @@ function Start-ViaDotnetHost([string]$DotnetExe) {
     if ($p.HasExited -and $p.ExitCode -ne 0) {
         throw "LocalWhisper exited immediately with code $($p.ExitCode)."
     }
-    Write-Host "[STARTED] LocalWhisper via signed dotnet host (PID $($p.Id))." -ForegroundColor Green
+    Write-Host "[STARTED] LocalWhisper is running in your system tray (PID $($p.Id))." -ForegroundColor Green
 }
 
 function Start-LocalWhisperApp([string]$DotnetExe) {
-    # Check if already running via LocalWhisper mutex (read-only).
-    try {
-        $existing = $null
-        if ([System.Threading.Mutex]::TryOpenExisting("Local\LocalWhisperWinD_SingleInstance", [ref]$existing)) {
-            $existing.Dispose()
-            Write-Host "[INFO] LocalWhisper is already running in your system tray." -ForegroundColor Yellow
-            return
-        }
-    } catch { }
+    if (Test-LocalWhisperMutex) {
+        Write-Host "[INFO] LocalWhisper is already running in your system tray." -ForegroundColor Yellow
+        return
+    }
 
     if ($PreferExe -and (Test-Path -LiteralPath $AppExe)) {
         try {
@@ -121,55 +180,38 @@ function Start-LocalWhisperApp([string]$DotnetExe) {
     Start-ViaDotnetHost -DotnetExe $DotnetExe
 }
 
-function Stop-RunningLocalWhisper {
-    $stoppedAny = $false
-    try {
-        $procs = Get-CimInstance Win32_Process -Filter "Name='dotnet.exe' OR Name='LocalWhisper.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { ($_.Name -eq 'LocalWhisper.exe') -or ($_.CommandLine -like '*LocalWhisper.dll*') }
-        foreach ($proc in $procs) {
-            if ($proc.ProcessId -eq $PID) { continue }
-            Write-Host "[UPDATE] Stopping running LocalWhisper (PID $($proc.ProcessId)) before rebuild..." -ForegroundColor Yellow
-            try {
-                $p = Get-Process -Id $proc.ProcessId -ErrorAction Stop
-                [void]$p.CloseMainWindow()
-                if (-not $p.WaitForExit(1500)) {
-                    Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
-                }
-                $stoppedAny = $true
-            } catch { }
-        }
-    } catch { }
-
-    if ($stoppedAny) {
-        $deadline = (Get-Date).AddSeconds(5)
-        while ((Get-Date) -lt $deadline) {
-            $existing = $null
-            $stillOpen = $false
-            try {
-                if ([System.Threading.Mutex]::TryOpenExisting("Local\LocalWhisperWinD_SingleInstance", [ref]$existing)) {
-                    $existing.Dispose()
-                    $stillOpen = $true
-                }
-            } catch { }
-            if (-not $stillOpen) { break }
-            Start-Sleep -Milliseconds 150
-        }
-        Start-Sleep -Milliseconds 250
-    }
-}
-
 try {
+    if ($Status) {
+        $running = Test-LocalWhisperMutex
+        $procs = Get-RunningLocalWhisperProcesses
+        if ($running -or $procs.Count -gt 0) {
+            $ids = ($procs | ForEach-Object { $_.ProcessId }) -join ", "
+            Write-Host "[RUNNING] LocalWhisper is active$(if ($ids) { " (PID: $ids)" } else { "" })." -ForegroundColor Green
+            exit 0
+        } else {
+            Write-Host "[STOPPED] LocalWhisper is not running." -ForegroundColor DarkGray
+            exit 1
+        }
+    }
+
+    if ($Stop) {
+        [void](Stop-RunningLocalWhisper)
+        exit 0
+    }
+
     if ($Uninstall) {
+        Write-Host "Stopping LocalWhisper (if running)..." -ForegroundColor Cyan
+        [void](Stop-RunningLocalWhisper -Quiet)
         Write-Host "Removing LocalWhisper shortcuts..." -ForegroundColor Cyan
         Remove-Shortcut $DesktopLnk
         Remove-Shortcut $StartMenuLnk
         Remove-Shortcut $StartupLnk
-        Write-Host "Done. Your repository and config.local.json were left intact." -ForegroundColor Green
+        Write-Host "Done. Your repository, models, and config.local.json were left intact." -ForegroundColor Green
         exit 0
     }
 
     # Unblock Mark-of-the-Web on downloaded ZIPs so Windows doesn't block scripts or tinyasr.dll.
-    foreach ($rel in @("native\win-x64\tinyasr.dll", "Install-LocalWhisper.cmd", "Start-LocalWhisper.cmd", "Uninstall-LocalWhisper.cmd", "scripts\*.ps1")) {
+    foreach ($rel in @("native\win-x64\tinyasr.dll", "Install-LocalWhisper.cmd", "Start-LocalWhisper.cmd", "Stop-LocalWhisper.cmd", "Uninstall-LocalWhisper.cmd", "scripts\*.ps1")) {
         Get-Item -Path (Join-Path $RepoRoot $rel) -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
     }
 
@@ -193,19 +235,17 @@ try {
         }
     }
 
-    if (($Install -or -not $StartOnly) -and -not $SkipVerify -and (Test-Path -LiteralPath $VerifyScript)) {
+    if (($Install -or (-not $StartOnly -and -not $Restart)) -and -not $SkipVerify -and (Test-Path -LiteralPath $VerifyScript)) {
         Write-Host "[1/3] Verifying offline bundle SHA-256 checksums..." -ForegroundColor Cyan
         & $VerifyScript
         if ($LASTEXITCODE -ne 0) { throw "Bundle verification failed. Re-sync the repository and retry." }
     }
 
+    if ($Restart -or $needBuild) {
+        [void](Stop-RunningLocalWhisper -Quiet:$Silent)
+    }
+
     if ($needBuild) {
-        $isUpdate = (Test-Path -LiteralPath $AppDll)
-        Stop-RunningLocalWhisper
-        if ($Silent) {
-            $msg = if ($isUpdate) { "Updating LocalWhisper (rebuilding changed files, ~5s). Click OK to continue..." } else { "LocalWhisper is building for the first time (takes ~10s). Click OK to continue..." }
-            Show-Alert $msg "LocalWhisper" "Info"
-        }
         Write-Host "[2/3] Building LocalWhisper.App (Release, win-x64)..." -ForegroundColor Cyan
         & $dn.ExePath build $AppProj -c Release -r win-x64 --no-self-contained -nologo
         if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit code $LASTEXITCODE." }
@@ -231,6 +271,16 @@ try {
 
     if (-not $NoLaunch) {
         Start-LocalWhisperApp -DotnetExe $dn.ExePath
+    }
+
+    if ($Install -and -not $Silent) {
+        Write-Host ""
+        Write-Host "LocalWhisper is installed and ready (100% offline)." -ForegroundColor Green
+        Write-Host "  Hotkeys   : Win+D (dictate)  |  Win+Shift+D (template prompt)  |  Esc (cancel)"
+        Write-Host "  Start     : Start-LocalWhisper.cmd  (or Desktop shortcut)"
+        Write-Host "  Stop      : Stop-LocalWhisper.cmd   (or Tray -> Exit)"
+        Write-Host "  Uninstall : Uninstall-LocalWhisper.cmd"
+        Write-Host ""
     }
     exit 0
 } catch {
