@@ -257,15 +257,15 @@ try {
 
     if ($Install) {
         Write-Host "[3/3] Creating Desktop & Start Menu shortcuts..." -ForegroundColor Cyan
-        New-Shortcut -LinkPath $DesktopLnk -TargetPath $StartCmd -WorkingDirectory $RepoRoot -Description "LocalWhisper — 100% offline voice dictation"
-        New-Shortcut -LinkPath $StartMenuLnk -TargetPath $StartCmd -WorkingDirectory $RepoRoot -Description "LocalWhisper — 100% offline voice dictation"
+        New-Shortcut -LinkPath $DesktopLnk -TargetPath $StartCmd -WorkingDirectory $RepoRoot -Description "LocalWhisper - 100% offline voice dictation"
+        New-Shortcut -LinkPath $StartMenuLnk -TargetPath $StartCmd -WorkingDirectory $RepoRoot -Description "LocalWhisper - 100% offline voice dictation"
 
         if ($EnableAutoStart) {
-            New-Shortcut -LinkPath $StartupLnk -TargetPath $StartCmd -WorkingDirectory $RepoRoot -Description "LocalWhisper — Start with Windows"
+            New-Shortcut -LinkPath $StartupLnk -TargetPath $StartCmd -WorkingDirectory $RepoRoot -Description "LocalWhisper - Start with Windows"
         } elseif (-not $Silent) {
             $ans = Read-Host "Start LocalWhisper automatically when Windows signs in? [y/N]"
             if ($ans -match '^(y|yes)$') {
-                New-Shortcut -LinkPath $StartupLnk -TargetPath $StartCmd -WorkingDirectory $RepoRoot -Description "LocalWhisper — Start with Windows"
+                New-Shortcut -LinkPath $StartupLnk -TargetPath $StartCmd -WorkingDirectory $RepoRoot -Description "LocalWhisper - Start with Windows"
             }
         }
     }
