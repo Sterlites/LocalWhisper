@@ -23,7 +23,7 @@ jobs:
 
       - name: Static air-gap audit
         run: |
-          if grep -rnE "HttpClient|System\.Net|api\.groq|VpsTunnel|dpapi|gsk_" src/ | grep -v "BytesSentExternal"; then
+          if grep -rnE --exclude-dir=bin --exclude-dir=obj "HttpClient|System\.Net|api\.groq|VpsTunnel|dpapi|gsk_" src/ | grep -v "BytesSentExternal"; then
             echo "Unexpected network/cloud reference found!"
             exit 1
           fi

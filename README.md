@@ -14,7 +14,7 @@ Open-sourced by **[Sterlites.com](https://sterlites.com)** as a quiet gift to th
 ## Why LocalWhisper
 
 - **Private by construction.** No `HttpClient`, no telemetry, no API keys, no cloud fallback, and no spoken text written to `daemon.log`. Privacy is enforced architecturally, not by policy.
-- **Tiny CPU-only footprint.** Runs entirely on CPU via INT4-quantized Zipformer/Zapformer models (~69 MiB total on disk) and a ~1.6 MB Rust native runtime (`tinyasr.dll`) with AVX2 / AVX-512 SIMD dispatch.
+- **Tiny CPU-only footprint.** Runs entirely on CPU via INT4-quantized Zipformer/Zapformer models (~69 MiB total on disk) and a ~1.3 MB Rust native runtime (`tinyasr.dll`, static CRT `/MT`) with AVX2 / AVX-512 SIMD dispatch.
 - **English, Hindi, and Hinglish first-class.** Ships both `en-ru-uk` (31.9 MiB) and `hi-mr-ur` (30.4 MiB) packs alongside `tinylid` spoken-language identification, `tinypar` paragraph formatting, and Silero VAD — plus an optional deterministic Romanized Latin output mode for Hindi.
 - **Desktop workflow polish.** Always-warm hardware mic capture (`350 ms` pre-roll + `250 ms` silence pad), dark floating HUD pill, instant Ghost Paste (`Ctrl+V`) with Terminal/Focus guards and clipboard restore, and zero-LLM template prompt formatting.
 - **Peaceful coexistence.** Keeps familiar `Win+D`, `Win+Shift+D`, and `Esc` bindings and automatically detects sibling dictation daemons (such as `GroqWhisper`) via read-only mutex checks so two hooks never collide.

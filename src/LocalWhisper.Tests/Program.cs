@@ -55,12 +55,9 @@ Test("ModelManifest verifies all bundled models against SHA-256", () => {
     var manifest = ModelManifest.Load(Path.Combine(repoRoot, "models", "manifest.json"));
     AssertTrue(manifest is not null, "manifest missing");
     var res = manifest!.Verify(repoRoot, skipCache: true);
-    // tinyasr.dll is built by Windows CI workflow; all 5 model packs must be present and valid!
     AssertEq(0, res.MismatchedFiles.Count, "checksum mismatch: " + string.Join(", ", res.MismatchedFiles));
-    AssertTrue(res.CheckedCount >= 5, $"expected >=5 checked models, got {res.CheckedCount}");
-    foreach (string missing in res.MissingFiles) {
-        AssertEq("native/win-x64/tinyasr.dll", missing, "unexpected missing file");
-    }
+    AssertEq(0, res.MissingFiles.Count, "missing required bundle file: " + string.Join(", ", res.MissingFiles));
+    AssertTrue(res.AllValid && res.CheckedCount == 6, $"expected all 6 bundle files valid, got {res.CheckedCount} ({res.Summary})");
 });
 
 Test("GlossaryEngine applies exact casing and Devanagari alias rescue", () => {
