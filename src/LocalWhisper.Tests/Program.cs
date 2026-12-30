@@ -171,6 +171,79 @@ Test("LocalTelemetryEngine guarantees 0 bytes external egress", () => {
     AssertEq(3, snap.DailyWords);
 });
 
+Test("StreamingEventAccumulator handles partial, commit, join, replace, and eou", () => {
+    var acc = new StreamingEventAccumulator();
+
+    var u1 = acc.ApplyEventsJson("""[{"type":"partial","open":[{"text":"Hello"}],"tail":[{"text":"wor"},{"text":"ld","join":true}]}]""");
+    AssertEq("", u1.NewlyCommittedText);
+    AssertEq("Hello world", u1.PartialText);
+    AssertEq("Hello world", acc.DisplayText);
+    AssertTrue(!u1.EndOfUtterance, "no eou expected");
+
+    var u2 = acc.ApplyEventsJson("""[{"type":"commit","words":[{"text":"Hello"},{"text":"world"}]},{"type":"partial","open":[],"tail":[{"text":"now"}]}]""");
+    AssertEq("Hello world", u2.NewlyCommittedText);
+    AssertTrue(!u2.NewlyCommittedStartsJoined, "first commit should not be joined");
+    AssertEq("Hello world", u2.FullCommittedText);
+    AssertEq("now", u2.PartialText);
+    AssertEq("Hello world now", acc.DisplayText);
+
+    // Punctuation joined to the previous commit chunk must flag NewlyCommittedStartsJoined=true.
+    var u3 = acc.ApplyEventsJson("""[{"type":"commit","words":[{"text":",","join":true},{"text":"everyone"}]},{"type":"eou","at":2.4,"p":0.91}]""");
+    AssertEq(", everyone", u3.NewlyCommittedText);
+    AssertTrue(u3.NewlyCommittedStartsJoined, "expected join flag for leading punctuation commit");
+    AssertEq("Hello world, everyone", u3.FullCommittedText);
+    AssertTrue(u3.EndOfUtterance, "p=0.91 should signal EOU");
+
+    // EOU <= 0.5 should not trigger EndOfUtterance.
+    var u4 = acc.ApplyEventsJson("""[{"type":"eou","at":2.8,"p":0.42}]""");
+    AssertTrue(!u4.EndOfUtterance, "p=0.42 should not signal EOU");
+
+    // Replace updates FullCommittedText (e.g., paragraph break from tinypar) without duplicating NewlyCommittedText.
+    var u5 = acc.ApplyEventsJson("""[{"type":"replace","words":[{"text":"Hello"},{"text":"world"},{"text":",","join":true},{"text":"\n\n"},{"text":"everyone."}]}]""");
+    AssertTrue(u5.HasReplace, "expected HasReplace=true");
+    AssertEq("", u5.NewlyCommittedText);
+    AssertEq("Hello world,\n\neveryone.", u5.FullCommittedText);
+    AssertEq("", u5.PartialText);
+
+    acc.Reset();
+    AssertEq("", acc.DisplayText);
+});
+
+Test("AppConfig normalizes live_mode, live_language, and legacy live_preview_enabled", () => {
+    string repoRoot = AppRootResolver.Resolve(AppContext.BaseDirectory, Environment.CurrentDirectory);
+    var cfg = AppConfig.LoadEffective(repoRoot);
+    AssertEq("off", cfg.Asr.LiveMode);
+    AssertEq("auto", cfg.Asr.LiveLanguage);
+    AssertTrue(!cfg.Asr.LivePreviewEnabled, "live preview should default off");
+
+    AssertEq("preview", AppConfig.NormalizeLiveMode("HUD"));
+    AssertEq("commit_type", AppConfig.NormalizeLiveMode("live_type"));
+    AssertEq("off", AppConfig.NormalizeLiveMode("unknown"));
+    AssertEq("en", AppConfig.NormalizeLiveLanguage("English"));
+    AssertEq("hi", AppConfig.NormalizeLiveLanguage("hi"));
+    AssertEq("auto", AppConfig.NormalizeLiveLanguage("hinglish"));
+
+    string tmpDir = Path.Combine(Path.GetTempPath(), "lw_cfg_test_" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(tmpDir);
+    try {
+        File.WriteAllText(Path.Combine(tmpDir, "config.json"), """{"asr":{"live_preview_enabled":true}}""");
+        var legacy = AppConfig.LoadEffective(tmpDir);
+        AssertEq("preview", legacy.Asr.LiveMode);
+        AssertTrue(legacy.Asr.LivePreviewEnabled, "legacy flag should sync");
+
+        legacy.Asr.LiveMode = "commit_type";
+        legacy.Asr.LiveLanguage = "hi";
+        legacy.Save(Path.Combine(tmpDir, "config.local.json"));
+
+        var reloaded = AppConfig.LoadEffective(tmpDir);
+        AssertEq("commit_type", reloaded.Asr.LiveMode);
+        AssertEq("hi", reloaded.Asr.LiveLanguage);
+        AssertTrue(reloaded.Asr.LivePreviewEnabled, "commit_type should keep LivePreviewEnabled=true");
+    } finally {
+        Directory.Delete(tmpDir, recursive: true);
+    }
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
 

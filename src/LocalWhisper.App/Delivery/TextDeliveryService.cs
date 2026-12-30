@@ -136,6 +136,32 @@ public sealed class TextDeliveryService {
         return null;
     }
 
+    /// <summary>
+    /// Types finalized live-streaming `commit` text directly into the original focused window
+    /// without modifying the user's clipboard. Silently refuses if window focus changed.
+    /// </summary>
+    public async Task<bool> TypeCommittedChunkAsync(string text, IntPtr targetHwnd) {
+        if (string.IsNullOrEmpty(text)) return false;
+        IntPtr curHwnd = GetForegroundWindow();
+        if (targetHwnd != IntPtr.Zero && curHwnd != IntPtr.Zero && curHwnd != targetHwnd) {
+            return false; // Focus guard: never type into a different app mid-dictation.
+        }
+
+        string norm = text.Replace("\r\n", "\n").Replace('\r', '\n');
+        for (int i = 0; i < norm.Length; i++) {
+            char ch = norm[i];
+            if (ch == '\n') SendVirtualKeyTap(VK_RETURN);
+            else if (char.IsHighSurrogate(ch) && i + 1 < norm.Length && char.IsLowSurrogate(norm[i + 1])) {
+                SendUnicodeUnit(ch);
+                SendUnicodeUnit(norm[++i]);
+            } else {
+                SendUnicodeUnit(ch);
+            }
+            if ((i & 15) == 15) await Task.Delay(2).ConfigureAwait(true);
+        }
+        return true;
+    }
+
     private async Task RestoreClipboardDelayedAsync(long gen, string pastedText, string? verbatimForWinV, string? prevText, Bitmap? prevBitmap, StringCollection? prevFiles) {
         try {
             await Task.Delay(280).ConfigureAwait(true);

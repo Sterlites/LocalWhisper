@@ -75,11 +75,22 @@ Then manage LocalWhisper with a single click from Explorer (or from PowerShell):
 | **`Esc`** | Cancel the active recording |
 | **Tray → Language Mode** | Switch between `Hinglish (Auto per-clause)`, `English Only`, `Hindi Only`, and `Auto (Whole Utterance)` |
 | **Tray → Hindi Output** | Toggle Devanagari (`नमस्ते`) vs. Romanized Latin (`namaste`) output |
+| **Tray → Live Streaming** | Switch between `Off (Final Pass Only)`, `HUD Caption Preview`, and `Live Commit-to-App Typing` (+ `Streaming Language`: `Auto`, `en`, `hi`) |
 | **Tray → Audio & Output** | Toggle Always-Warm Mic (350 ms pre-roll), Instant Ghost Paste (`Ctrl+V`), or `last_capture.wav` diagnostic save |
 | **Tray → Offline Stats & Privacy** | Inspect loaded packs, RAM usage, latency/RTF, daily clip/word count, and `0 B sent` |
 | **Tray → Daemon Coexistence** | Check for or switch cleanly with a running `GroqWhisper` daemon |
 | **Tray → Pause Hotkeys** | Temporarily restore native Windows `Win+D` / `Win+Shift+D` shortcuts |
 | **Tray → Exit** | Stop LocalWhisper and purge transient logs |
+
+### Live Streaming Modes
+
+Live streaming is available directly from **Tray → Live Streaming** (or **Settings...**) and persisted to `config.local.json`:
+
+- **`Off (Final Pass Only)`** *(default)* — records silently, then runs the full-accuracy `LanguageRouter` pass on stop (best for Hinglish).
+- **`HUD Caption Preview`** (`live_mode: "preview"`) — shows real-time committed text and italic partial hypotheses in a non-activating bar beneath the HUD while you speak, then runs the full-accuracy `LanguageRouter` batch pass on stop before pasting.
+- **`Live Commit-to-App Typing`** (`live_mode: "commit_type"`) — displays the live caption bar *and* types each finalized `commit` chunk directly into the originally focused app via Unicode `SendInput` (no clipboard modification). On stop, flushes any remaining tail words without duplicating text. If window focus changes mid-dictation, typing pauses automatically and falls back to caption-only. During **`Win+Shift+D`** Template Prompt Mode, `commit_type` temporarily downgrades to `preview` so the template wraps the full utterance cleanly.
+
+> **Note:** Because TinyASR's streaming session takes a single language (`en` or `hi`), **Streaming Language** defaults to `auto` (`hi` when Language Mode is Hindi Only, otherwise `en`). For mixed English/Hindi Hinglish dictation, `HUD Caption Preview` gives live visual feedback while preserving full per-clause EN/HI switching on stop.
 
 ---
 

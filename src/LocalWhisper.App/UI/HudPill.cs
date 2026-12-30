@@ -92,6 +92,130 @@ public sealed class PrivacyStatsPopup : Form {
     }
 }
 
+public sealed class LiveCaptionBar : Form {
+    private const int WM_MOUSEACTIVATE = 0x0021;
+    private const int MA_NOACTIVATE = 0x0003;
+
+    private string _committed = "";
+    private string _partial = "";
+    private string _badge = "LIVE";
+
+    public LiveCaptionBar() {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        TopMost = true;
+        StartPosition = FormStartPosition.Manual;
+        DoubleBuffered = true;
+        BackColor = Color.FromArgb(16, 18, 24);
+        Size = new Size(560, 56);
+        Opacity = 0.96;
+    }
+
+    protected override bool ShowWithoutActivation => true;
+
+    protected override CreateParams CreateParams {
+        get {
+            var cp = base.CreateParams;
+            cp.ExStyle |= 0x08000000 | 0x00000080 | 0x00000008;
+            return cp;
+        }
+    }
+
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == WM_MOUSEACTIVATE) { m.Result = (IntPtr)MA_NOACTIVATE; return; }
+        base.WndProc(ref m);
+    }
+
+    public void UpdateCaption(Rectangle hudBounds, string committed, string partial, string badge) {
+        if (IsDisposed) return;
+        _committed = committed ?? "";
+        _partial = partial ?? "";
+        _badge = string.IsNullOrWhiteSpace(badge) ? "LIVE" : badge;
+
+        int targetW = Math.Max(480, Math.Min(680, hudBounds.Width + 70));
+        int targetH = 56;
+        if (Width != targetW || Height != targetH) {
+            Size = new Size(targetW, targetH);
+            var old = Region;
+            using var path = DarkMenuRenderer.RoundedRect(new Rectangle(0, 0, Width, Height), 14);
+            Region = new Region(path);
+            old?.Dispose();
+        }
+
+        var area = Screen.FromRectangle(hudBounds).WorkingArea;
+        int x = Math.Max(area.Left + 8, Math.Min(hudBounds.Left + (hudBounds.Width - Width) / 2, area.Right - Width - 8));
+        int y = Math.Min(area.Bottom - Height - 8, hudBounds.Bottom + 6);
+        Location = new Point(x, y);
+        if (!Visible) Show();
+        Invalidate();
+    }
+
+    public void UpdateBadge(string badge) {
+        if (IsDisposed || string.IsNullOrWhiteSpace(badge)) return;
+        _badge = badge;
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+        using (var bg = new SolidBrush(Color.FromArgb(16, 18, 24)))
+        using (var border = new Pen(Color.FromArgb(140, 52, 211, 153), 1.2f))
+        using (var path = DarkMenuRenderer.RoundedRect(new Rectangle(1, 1, Width - 3, Height - 3), 13)) {
+            e.Graphics.FillPath(bg, path);
+            e.Graphics.DrawPath(border, path);
+        }
+
+        using var badgeFont = new Font("Consolas", 7.6f, FontStyle.Bold);
+        using var badgeBrush = new SolidBrush(Color.FromArgb(52, 211, 153));
+        e.Graphics.DrawString(_badge, badgeFont, badgeBrush, 14, 7);
+
+        string flatCommitted = _committed.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
+        string flatPartial = _partial.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
+        string combined = (flatCommitted.Length > 0 && flatPartial.Length > 0) ? $"{flatCommitted} {flatPartial}" : (flatCommitted.Length > 0 ? flatCommitted : flatPartial);
+        if (combined.Length == 0) {
+            using var waitFont = new Font("Segoe UI", 9.0f, FontStyle.Italic);
+            using var waitBrush = new SolidBrush(Color.FromArgb(148, 163, 184));
+            e.Graphics.DrawString("Listening...", waitFont, waitBrush, 14, 24);
+            return;
+        }
+
+        // Keep the most recent ~110 characters visible so the active words never scroll off.
+        const int maxChars = 110;
+        string displayCommitted = flatCommitted;
+        string displayPartial = flatPartial;
+        if (combined.Length > maxChars) {
+            if (displayPartial.Length >= maxChars) {
+                displayCommitted = "";
+                displayPartial = "…" + displayPartial.Substring(displayPartial.Length - (maxChars - 1)).TrimStart();
+            } else {
+                int keep = Math.Max(0, maxChars - displayPartial.Length);
+                displayCommitted = keep > 3 && flatCommitted.Length > keep
+                    ? "…" + flatCommitted.Substring(flatCommitted.Length - (keep - 1)).TrimStart()
+                    : (keep <= 3 ? "" : flatCommitted);
+            }
+        }
+
+        using var textFont = new Font("Segoe UI", 9.4f);
+        using var partialFont = new Font("Segoe UI", 9.4f, FontStyle.Italic);
+        using var committedBrush = new SolidBrush(Color.FromArgb(241, 245, 249));
+        using var partialBrush = new SolidBrush(Color.FromArgb(110, 231, 183));
+
+        float x = 14f;
+        float y = 24f;
+        float maxW = Width - 28f;
+        if (displayCommitted.Length > 0) {
+            e.Graphics.DrawString(displayCommitted, textFont, committedBrush, new RectangleF(x, y, maxW, 24f));
+            var csz = e.Graphics.MeasureString(displayCommitted + " ", textFont, new PointF(x, y), StringFormat.GenericTypographic);
+            x += Math.Min(maxW - 40f, csz.Width);
+        }
+        if (displayPartial.Length > 0 && x < Width - 24f) {
+            e.Graphics.DrawString(displayPartial, partialFont, partialBrush, new RectangleF(x, y, Width - x - 14f, 24f));
+        }
+    }
+}
+
 public sealed class HudPill : Form {
     private const int WM_ENDSESSION = 0x0016;
     private const int WM_MOUSEACTIVATE = 0x0021;
@@ -105,6 +229,7 @@ public sealed class HudPill : Form {
     private Rectangle _textRect, _statsRect, _modeRect;
     private LocalTelemetrySnapshot? _snap;
     private readonly PrivacyStatsPopup _popup;
+    private readonly LiveCaptionBar _caption;
     private readonly System.Windows.Forms.Timer _hoverWatch;
 
     public event EventHandler? ErrorOrActionClicked;
@@ -123,6 +248,8 @@ public sealed class HudPill : Form {
 
         _popup = new PrivacyStatsPopup();
         _ = _popup.Handle;
+        _caption = new LiveCaptionBar();
+        _ = _caption.Handle;
         _hoverWatch = new System.Windows.Forms.Timer { Interval = 180 };
         _hoverWatch.Tick += (s, e) => {
             if (!_popup.Visible) { _hoverWatch.Stop(); return; }
@@ -195,10 +322,25 @@ public sealed class HudPill : Form {
         Invalidate();
     }
 
+    public void UpdateLiveCaption(string committed, string partial, string badge = "LIVE") {
+        if (IsDisposed || !Visible) return;
+        _caption.UpdateCaption(Bounds, committed, partial, badge);
+    }
+
+    public void UpdateLiveCaptionBadge(string badge) {
+        if (IsDisposed || !Visible || !_caption.Visible) return;
+        _caption.UpdateBadge(badge);
+    }
+
+    public void HideLiveCaption() {
+        if (!_caption.IsDisposed && _caption.Visible) _caption.Hide();
+    }
+
     public new void Hide() {
         _pinned = false; _hoverStats = false; _hoverMode = false; _hoverError = false; _clickable = false;
         _hoverWatch.Stop();
         if (_popup.Visible) _popup.Hide();
+        if (_caption.Visible) _caption.Hide();
         if (!IsDisposed) base.Hide();
     }
 
@@ -301,6 +443,7 @@ public sealed class HudPill : Form {
             _hoverWatch.Stop();
             _hoverWatch.Dispose();
             if (!_popup.IsDisposed) { _popup.Close(); _popup.Dispose(); }
+            if (!_caption.IsDisposed) { _caption.Close(); _caption.Dispose(); }
         }
         base.Dispose(disposing);
     }

@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using LocalWhisper.App.Audio;
@@ -48,7 +51,7 @@ public sealed class TrayDaemon : ApplicationContext {
     private readonly OfflinePromptFormatter _formatter;
     private readonly HudPill _hud;
     private readonly NotifyIcon _tray;
-    private readonly ToolStripMenuItem _pauseItem, _langMenu, _scriptItem, _lastErrorItem, _takeOverItem, _ghostPasteItem, _preRollItem, _saveWavItem;
+    private readonly ToolStripMenuItem _pauseItem, _langMenu, _liveMenu, _liveLangMenu, _scriptItem, _lastErrorItem, _takeOverItem, _ghostPasteItem, _preRollItem, _saveWavItem;
     private readonly System.Windows.Forms.Timer _recTimer, _hideTimer, _logCleanupTimer, _conflictTimer;
     private readonly Stopwatch _recWatch = new();
     private readonly HookProc _hookDelegate;
@@ -58,6 +61,24 @@ public sealed class TrayDaemon : ApplicationContext {
     private TinyAsrPack? _enPack, _hiPack;
     private TinyLidDetector? _lid;
     private LanguageRouter? _router;
+
+    // Live streaming state (session handle is strictly owned by the streaming worker thread)
+    private ConcurrentQueue<float[]>? _liveQueue;
+    private AutoResetEvent? _liveSignal;
+    private CancellationTokenSource? _liveCts;
+    private Task? _liveWorkerTask;
+    private bool _liveFlushRequested;
+    private bool _liveSessionActive;
+    private string _liveActiveMode = "off";
+    private string _liveActiveLang = "en";
+    private IntPtr _liveTargetHwnd = IntPtr.Zero;
+    private bool _liveEnqueuedAny;
+    private bool _liveFocusLost;
+    private readonly StringBuilder _liveAllTyped = new();
+    private readonly object _liveTypeLock = new();
+    private readonly ConcurrentQueue<string> _liveTypeQueue = new();
+    private Task _liveTypeChain = Task.CompletedTask;
+    private bool _liveTypeDraining;
 
     private IntPtr _hookId = IntPtr.Zero, _currentIconHandle = IntPtr.Zero;
     private bool _isRecording, _recordingPromptMode, _isBusy, _paused;
@@ -153,6 +174,19 @@ public sealed class TrayDaemon : ApplicationContext {
             Checked = _config.HindiScript == "latin"
         };
 
+        _liveMenu = new ToolStripMenuItem("Live Streaming");
+        AddLiveModeItem("Off (Final Pass Only)", "off");
+        AddLiveModeItem("HUD Caption Preview", "preview");
+        AddLiveModeItem("Live Commit-to-App Typing", "commit_type");
+        _liveMenu.DropDownItems.Add(new ToolStripSeparator());
+        _liveLangMenu = new ToolStripMenuItem("Streaming Language");
+        AddLiveLangItem("Auto (Follow Language Mode)", "auto");
+        AddLiveLangItem("English (en)", "en");
+        AddLiveLangItem("Hindi (hi)", "hi");
+        StyleSub(_liveLangMenu);
+        _liveMenu.DropDownItems.Add(_liveLangMenu);
+        StyleSub(_liveMenu);
+
         var copyMenu = new ToolStripMenuItem("Copy Last");
         copyMenu.DropDownItems.Add(new ToolStripMenuItem("Last Output", null, (s, e) => CopyText(_lastOutput, "Copied last output")));
         copyMenu.DropDownItems.Add(new ToolStripMenuItem("Verbatim Speech (Raw)", null, (s, e) => CopyText(_lastRaw, "Copied verbatim speech")));
@@ -192,7 +226,7 @@ public sealed class TrayDaemon : ApplicationContext {
         _pauseItem = new ToolStripMenuItem(_paused ? "Resume Hotkeys" : "Pause Hotkeys", null, (s, e) => TogglePause());
 
         menu.Items.AddRange(new ToolStripItem[] {
-            _langMenu, _scriptItem, copyMenu, audioMenu, new ToolStripSeparator(),
+            _langMenu, _scriptItem, _liveMenu, copyMenu, audioMenu, new ToolStripSeparator(),
             daemonMenu, statsItem, settingsItem, diagMenu, new ToolStripSeparator(),
             _pauseItem, new ToolStripMenuItem("Exit", null, (s, e) => ExitCleanly())
         });
@@ -244,6 +278,60 @@ public sealed class TrayDaemon : ApplicationContext {
             Checked = string.Equals(_config.LanguageMode, mode, StringComparison.OrdinalIgnoreCase)
         };
         _langMenu.DropDownItems.Add(item);
+    }
+
+    private void AddLiveModeItem(string title, string mode) {
+        var item = new ToolStripMenuItem(title, null, (s, e) => SetLiveMode(mode)) {
+            Tag = mode,
+            Checked = string.Equals(_config.Asr.LiveMode, mode, StringComparison.OrdinalIgnoreCase)
+        };
+        _liveMenu.DropDownItems.Add(item);
+    }
+
+    private void AddLiveLangItem(string title, string lang) {
+        var item = new ToolStripMenuItem(title, null, (s, e) => SetLiveLanguage(lang)) {
+            Tag = lang,
+            Checked = string.Equals(_config.Asr.LiveLanguage, lang, StringComparison.OrdinalIgnoreCase)
+        };
+        _liveLangMenu.DropDownItems.Add(item);
+    }
+
+    private void SetLiveMode(string mode) {
+        _config.Asr.LiveMode = AppConfig.NormalizeLiveMode(mode);
+        _config.Asr.LivePreviewEnabled = _config.Asr.LiveMode != "off";
+        _config.Save(_configLocalPath);
+        SyncLiveMenuChecks();
+        string desc = _config.Asr.LiveMode switch {
+            "preview" => "Live Streaming: HUD Preview",
+            "commit_type" => "Live Streaming: Commit-to-App Typing",
+            _ => "Live Streaming: Off"
+        };
+        FlashHud(desc, Color.FromArgb(52, 211, 153), 1800);
+    }
+
+    private void SetLiveLanguage(string lang) {
+        _config.Asr.LiveLanguage = AppConfig.NormalizeLiveLanguage(lang);
+        _config.Save(_configLocalPath);
+        SyncLiveMenuChecks();
+        FlashHud($"Streaming Language: {_config.Asr.LiveLanguage}", Color.FromArgb(52, 211, 153), 1600);
+    }
+
+    private void SyncLiveMenuChecks() {
+        foreach (ToolStripItem i in _liveMenu.DropDownItems) {
+            if (i is ToolStripMenuItem mi && mi.Tag is string tag) {
+                mi.Checked = string.Equals(tag, _config.Asr.LiveMode, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        foreach (ToolStripItem i in _liveLangMenu.DropDownItems) {
+            if (i is ToolStripMenuItem mi && mi.Tag is string tag) {
+                mi.Checked = string.Equals(tag, _config.Asr.LiveLanguage, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+    }
+
+    private string ResolveLiveStreamingLanguage() {
+        if (_config.Asr.LiveLanguage is "en" or "hi") return _config.Asr.LiveLanguage;
+        return _config.LanguageMode == "hi" ? "hi" : "en";
     }
 
     private void SetLanguageMode(string mode) {
@@ -508,34 +596,265 @@ public sealed class TrayDaemon : ApplicationContext {
     private void StartRecording(bool promptMode) {
         try {
             _hideTimer.Stop();
+            _liveTargetHwnd = TextDeliveryService.GetForegroundWindow();
+            _liveActiveMode = _config.Asr.LiveMode;
+            // In Template Prompt Mode, downgrade commit_type to preview so the final template wraps the whole text cleanly.
+            if (promptMode && _liveActiveMode == "commit_type") _liveActiveMode = "preview";
+            _liveActiveLang = ResolveLiveStreamingLanguage();
+
             _recorder.StartRecording();
             _isRecording = true; _recordingPromptMode = promptMode;
             _recWatch.Restart(); _recTimer.Start();
             Color c = promptMode ? Color.FromArgb(168, 85, 247) : Color.FromArgb(239, 68, 68);
             SetTrayIcon(c);
-            _hud.ShowStatus(promptMode ? "TEMPLATE REC  00:00" : "REC  00:00", c, 0.1f);
+            string label = promptMode
+                ? "TEMPLATE REC  00:00"
+                : (_liveActiveMode == "commit_type" ? "LIVE TYPE  00:00" : (_liveActiveMode == "preview" ? "LIVE REC  00:00" : "REC  00:00"));
+            _hud.ShowStatus(label, c, 0.1f);
+
+            if (_liveActiveMode != "off") {
+                StartLiveStreaming();
+            }
         } catch (Exception ex) {
             _isRecording = false;
             ShowError("mic_error", "Microphone Error", ex.Message, "Verify your hardware microphone is connected and allowed in Windows Privacy settings.");
         }
     }
 
+    private void OnLivePcmChunk(float[] chunk) {
+        _liveQueue?.Enqueue(chunk);
+        try { _liveSignal?.Set(); } catch { }
+    }
+
+    private string FormatLiveSegment(string text) {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        string cleaned = _glossary.ApplyPostCorrections(text);
+        if (string.Equals(_config.HindiScript, "latin", StringComparison.OrdinalIgnoreCase) &&
+            HiScriptTransliterator.ContainsDevanagari(cleaned)) {
+            cleaned = HiScriptTransliterator.ToLatin(cleaned);
+        }
+        return cleaned.Trim();
+    }
+
+    private void StartLiveStreaming() {
+        CancelLiveStreaming();
+        _liveQueue = new ConcurrentQueue<float[]>();
+        _liveSignal = new AutoResetEvent(false);
+        _liveCts = new CancellationTokenSource();
+        Volatile.Write(ref _liveFlushRequested, false);
+        Volatile.Write(ref _liveSessionActive, false);
+        _liveEnqueuedAny = false;
+        Volatile.Write(ref _liveFocusLost, false);
+        lock (_liveTypeLock) _liveAllTyped.Clear();
+        while (_liveTypeQueue.TryDequeue(out _)) { }
+        _liveTypeChain = Task.CompletedTask;
+        _liveTypeDraining = false;
+
+        string badge = _liveActiveMode == "commit_type"
+            ? $"LIVE TYPE · {_liveActiveLang.ToUpperInvariant()}"
+            : $"LIVE PREVIEW · {_liveActiveLang.ToUpperInvariant()}";
+        _hud.UpdateLiveCaption("", "", badge);
+        _recorder.LiveAudioChunkAvailable += OnLivePcmChunk;
+
+        var cts = _liveCts;
+        var queue = _liveQueue;
+        var signal = _liveSignal;
+        string lang = _liveActiveLang;
+        bool commitType = _liveActiveMode == "commit_type";
+
+        _liveWorkerTask = Task.Run(() => {
+            try {
+                EnsureAsrInitialized();
+                if (cts.IsCancellationRequested) return;
+
+                var batch = new System.Collections.Generic.List<float>(6400);
+                // If user tapped stop quickly before init finished, avoid creating a session for tiny clips.
+                if (Volatile.Read(ref _liveFlushRequested)) {
+                    DrainLiveQueue(queue, batch, maxSamples: int.MaxValue);
+                    if (batch.Count < 4000) return;
+                }
+
+                var pack = (TinyAsrPack)(lang == "hi" ? GetHiPack() : GetEnPack());
+                string context = _glossary.BuildContextPhrasesBlock();
+                using var session = pack.CreateStreamingSession(lang, _config.Asr.BeamSize, lowCpu: true, context, _config.Asr.ContextBiasScore);
+                Volatile.Write(ref _liveSessionActive, true);
+
+                if (batch.Count > 0) {
+                    var initialUpdate = session.Push(batch.ToArray());
+                    batch.Clear();
+                    HandleLiveUpdate(initialUpdate, commitType, badge);
+                }
+
+                while (!cts.IsCancellationRequested && !Volatile.Read(ref _liveFlushRequested)) {
+                    signal.WaitOne(80);
+                    DrainLiveQueue(queue, batch, maxSamples: 16000);
+                    if (batch.Count == 0) continue;
+
+                    var update = session.Push(batch.ToArray());
+                    batch.Clear();
+                    HandleLiveUpdate(update, commitType, badge);
+                }
+
+                if (Volatile.Read(ref _liveFlushRequested) && !cts.IsCancellationRequested) {
+                    while (!queue.IsEmpty) {
+                        DrainLiveQueue(queue, batch, maxSamples: 16000);
+                        if (batch.Count == 0) break;
+                        var tailUpdate = session.Push(batch.ToArray());
+                        batch.Clear();
+                        HandleLiveUpdate(tailUpdate, commitType, badge);
+                    }
+                    var finishUpdate = session.Finish();
+                    HandleLiveUpdate(finishUpdate, commitType, badge);
+                }
+            } catch (Exception ex) {
+                _logs.LogDaemon("LIVE_STREAM_ERR " + ex.Message);
+            }
+        });
+    }
+
+    private static void DrainLiveQueue(ConcurrentQueue<float[]> queue, System.Collections.Generic.List<float> batch, int maxSamples = 16000) {
+        while (queue.TryDequeue(out var chunk)) {
+            batch.AddRange(chunk);
+            if (batch.Count >= maxSamples) break;
+        }
+    }
+
+    private void HandleLiveUpdate(StreamingUpdate update, bool commitType, string baseBadge) {
+        string fullCommitted = FormatLiveSegment(update.FullCommittedText);
+        string partial = FormatLiveSegment(update.PartialText);
+
+        if (commitType && !string.IsNullOrEmpty(update.NewlyCommittedText) && !Volatile.Read(ref _liveFocusLost)) {
+            string toType = FormatLiveSegment(update.NewlyCommittedText);
+            if (toType.Length > 0) {
+                bool needsSpace = _liveEnqueuedAny && !update.NewlyCommittedStartsJoined && !toType.StartsWith('\n');
+                string payload = needsSpace ? (" " + toType) : toType;
+                _liveEnqueuedAny = true;
+                _liveTypeQueue.Enqueue(payload);
+                SafeUi(StartDrainLiveTypeQueue);
+            }
+        }
+
+        string badge = Volatile.Read(ref _liveFocusLost) ? "FOCUS MOVED · CAPTION ONLY" : baseBadge;
+        SafeUi(() => _hud.UpdateLiveCaption(fullCommitted, partial, badge));
+    }
+
+    private void StartDrainLiveTypeQueue() {
+        if (_liveTypeDraining) return;
+        _liveTypeDraining = true;
+        _liveTypeChain = DrainLiveTypeQueueAsync();
+    }
+
+    private async Task DrainLiveTypeQueueAsync() {
+        try {
+            while (_liveTypeQueue.TryDequeue(out var payload)) {
+                if (Volatile.Read(ref _liveFocusLost)) break;
+                bool ok = await _delivery.TypeCommittedChunkAsync(payload, _liveTargetHwnd).ConfigureAwait(true);
+                if (ok) {
+                    lock (_liveTypeLock) _liveAllTyped.Append(payload);
+                } else {
+                    Volatile.Write(ref _liveFocusLost, true);
+                    _hud.UpdateLiveCaptionBadge("FOCUS MOVED · CAPTION ONLY");
+                    break;
+                }
+            }
+        } finally {
+            _liveTypeDraining = false;
+            if (!Volatile.Read(ref _liveFocusLost) && !_liveTypeQueue.IsEmpty) {
+                StartDrainLiveTypeQueue();
+            }
+        }
+    }
+
+    private void CancelLiveStreaming() {
+        _recorder.LiveAudioChunkAvailable -= OnLivePcmChunk;
+        Volatile.Write(ref _liveFlushRequested, false);
+        Volatile.Write(ref _liveSessionActive, false);
+        var cts = _liveCts; _liveCts = null;
+        var sig = _liveSignal; _liveSignal = null;
+        var task = _liveWorkerTask; _liveWorkerTask = null;
+        _liveQueue = null;
+        while (_liveTypeQueue.TryDequeue(out _)) { }
+
+        try { cts?.Cancel(); } catch { }
+        try { sig?.Set(); } catch { }
+        try { task?.Wait(800); } catch { }
+        if (task is null || task.IsCompleted) {
+            cts?.Dispose();
+            sig?.Dispose();
+        }
+        SafeUi(_hud.HideLiveCaption);
+    }
+
     private void CancelRecording() {
         if (!_isRecording) return;
         _isRecording = false; _recordingPromptMode = false;
-        _recTimer.Stop(); _recWatch.Stop(); _recorder.CancelRecording();
+        _recTimer.Stop(); _recWatch.Stop();
+        CancelLiveStreaming();
+        _recorder.CancelRecording();
         SetTrayIcon(IdleTrayColor); _tray.Text = IdleTooltip;
         FlashHud("Recording cancelled", Color.FromArgb(148, 163, 184), 1200);
     }
 
     private async void StopAndTranscribeAsync() {
         bool promptMode = _recordingPromptMode;
-        IntPtr targetHwnd = TextDeliveryService.GetForegroundWindow();
+        string liveMode = _liveActiveMode;
+        IntPtr targetHwnd = _liveTargetHwnd != IntPtr.Zero ? _liveTargetHwnd : TextDeliveryService.GetForegroundWindow();
         _isRecording = false; _isBusy = true; _recTimer.Stop();
         long elapsedMs = _recWatch.ElapsedMilliseconds; _recWatch.Stop();
 
         try {
             var cap = await Task.Run(_recorder.StopRecording).ConfigureAwait(true);
+
+            // Live commit_type mode (non-Prompt): flush remaining streaming session tail without duplicate Ghost Paste.
+            if (liveMode == "commit_type" && !promptMode && _liveWorkerTask is not null) {
+                var sw = Stopwatch.StartNew();
+                _recorder.LiveAudioChunkAvailable -= OnLivePcmChunk;
+                var cts = _liveCts; _liveCts = null;
+                var sig = _liveSignal; _liveSignal = null;
+                var task = _liveWorkerTask; _liveWorkerTask = null;
+                _liveQueue = null;
+
+                Volatile.Write(ref _liveFlushRequested, true);
+                try { sig?.Set(); } catch { }
+                try { await task.ConfigureAwait(true); } catch { }
+                bool sessionRan = Volatile.Read(ref _liveSessionActive);
+                Volatile.Write(ref _liveSessionActive, false);
+                Volatile.Write(ref _liveFlushRequested, false);
+                cts?.Dispose();
+                sig?.Dispose();
+
+                // Drain any remaining enqueued commit chunks on the UI thread strictly FIFO.
+                if (!_liveTypeQueue.IsEmpty) StartDrainLiveTypeQueue();
+                try { await _liveTypeChain.ConfigureAwait(true); } catch { }
+
+                _hud.HideLiveCaption();
+                sw.Stop();
+
+                string combined;
+                lock (_liveTypeLock) combined = _liveAllTyped.ToString().Trim();
+                if (sessionRan) {
+                    if (combined.Length == 0) {
+                        FlashHud("No speech detected", Color.FromArgb(245, 158, 11), 1600);
+                        return;
+                    }
+
+                    _lastRaw = combined;
+                    _lastOutput = combined;
+                    double audioSec = cap?.AudioSec ?? (elapsedMs / 1000.0);
+                    _telemetry.Record(sw.ElapsedMilliseconds, audioSec, combined);
+                    _hud.UpdateStats(GetStatsSnapshot());
+                    _logs.LogPerf($"live=commit_type lang={_liveActiveLang} audio={audioSec:0.00}s flush={sw.ElapsedMilliseconds}ms chars={combined.Length}");
+                    SafeUi(() => { _logCleanupTimer.Stop(); _logCleanupTimer.Start(); });
+                    bool focusLost = Volatile.Read(ref _liveFocusLost);
+                    FlashHud($"Live typed [{_liveActiveLang}] ({sw.ElapsedMilliseconds} ms)", focusLost ? Color.FromArgb(245, 158, 11) : Color.FromArgb(34, 197, 94), 2200);
+                    return;
+                }
+                // If commit_type stopped before a session even started (too short or init error), fall through cleanly.
+            }
+
+            // Off or preview mode: tear down any live preview cleanly and run full-accuracy batch router pass.
+            if (liveMode != "off") CancelLiveStreaming();
+
             if (elapsedMs < 250 || cap is null || cap.Pcm16kMono.Length < 4000) {
                 FlashHud("Too short — ignored", Color.FromArgb(148, 163, 184), 1100);
                 return;
@@ -629,6 +948,7 @@ public sealed class TrayDaemon : ApplicationContext {
         if (dlg.ShowDialog() == DialogResult.OK && dlg.SettingsSaved) {
             _hud.SetModeBadge(ModeBadgeLabel);
             _scriptItem.Checked = _config.HindiScript == "latin";
+            SyncLiveMenuChecks();
             _conflictTimer.Interval = _config.Coexistence.PollIntervalMs;
             FlashHud("Settings saved (offline)", Color.FromArgb(52, 211, 153), 1800);
         }
@@ -699,6 +1019,7 @@ public sealed class TrayDaemon : ApplicationContext {
         _logCleanupTimer.Stop(); _logCleanupTimer.Dispose();
         _recTimer.Stop(); _recTimer.Dispose();
         _hideTimer.Stop(); _hideTimer.Dispose();
+        CancelLiveStreaming();
         _logs.PurgeTransientLogs();
         _recorder.Dispose();
         lock (_asrLock) { _enPack?.Dispose(); _hiPack?.Dispose(); _lid?.Dispose(); }

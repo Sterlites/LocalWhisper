@@ -23,6 +23,8 @@ public sealed class AsrConfig {
     public float LidHiThreshold { get; set; } = 0.50f;
     public float LidSwitchHysteresis { get; set; } = 0.08f;
     public bool LivePreviewEnabled { get; set; } = false;
+    public string LiveMode { get; set; } = "off";           // off | preview | commit_type
+    public string LiveLanguage { get; set; } = "auto";      // auto | en | hi
     public bool SilenceHallucinationFilter { get; set; } = true;
 }
 
@@ -105,6 +107,24 @@ public sealed class AppConfig {
         return cfg;
     }
 
+    public static string NormalizeLiveMode(string? s) {
+        if (string.IsNullOrWhiteSpace(s)) return "off";
+        return s.Trim().ToLowerInvariant() switch {
+            "preview" or "hud" or "caption" => "preview",
+            "commit_type" or "commit" or "type" or "live_type" => "commit_type",
+            _ => "off"
+        };
+    }
+
+    public static string NormalizeLiveLanguage(string? s) {
+        if (string.IsNullOrWhiteSpace(s)) return "auto";
+        return s.Trim().ToLowerInvariant() switch {
+            "en" or "english" => "en",
+            "hi" or "hindi" => "hi",
+            _ => "auto"
+        };
+    }
+
     public void Normalize() {
         LanguageMode = NormalizeLanguageMode(LanguageMode);
         HindiScript = NormalizeHindiScript(HindiScript);
@@ -119,6 +139,10 @@ public sealed class AppConfig {
         Asr.VadMinClauseMs = Math.Clamp(Asr.VadMinClauseMs, 150, 2000);
         Asr.LidHiThreshold = Math.Clamp(Asr.LidHiThreshold, 0.1f, 0.9f);
         Asr.LidSwitchHysteresis = Math.Clamp(Asr.LidSwitchHysteresis, 0.0f, 0.4f);
+        Asr.LiveMode = NormalizeLiveMode(Asr.LiveMode);
+        if (Asr.LiveMode == "off" && Asr.LivePreviewEnabled) Asr.LiveMode = "preview";
+        Asr.LivePreviewEnabled = Asr.LiveMode != "off";
+        Asr.LiveLanguage = NormalizeLiveLanguage(Asr.LiveLanguage);
 
         Audio.PreRollMs = Math.Clamp(Audio.PreRollMs, 100, 1000);
         Coexistence.PollIntervalMs = Math.Clamp(Coexistence.PollIntervalMs, 1000, 30000);
@@ -155,6 +179,8 @@ public sealed class AppConfig {
                 if (TryGetFloat(asr, "lid_hi_threshold", out var lt)) cfg.Asr.LidHiThreshold = lt;
                 if (TryGetFloat(asr, "lid_switch_hysteresis", out var lh)) cfg.Asr.LidSwitchHysteresis = lh;
                 if (TryGetBool(asr, "live_preview_enabled", out var lp)) cfg.Asr.LivePreviewEnabled = lp;
+                if (TryGetString(asr, "live_mode", out var lmd)) cfg.Asr.LiveMode = lmd;
+                if (TryGetString(asr, "live_language", out var llg)) cfg.Asr.LiveLanguage = llg;
                 if (TryGetBool(asr, "silence_hallucination_filter", out var sf)) cfg.Asr.SilenceHallucinationFilter = sf;
             }
 
@@ -214,6 +240,8 @@ public sealed class AppConfig {
                 ["lid_hi_threshold"] = Asr.LidHiThreshold,
                 ["lid_switch_hysteresis"] = Asr.LidSwitchHysteresis,
                 ["live_preview_enabled"] = Asr.LivePreviewEnabled,
+                ["live_mode"] = Asr.LiveMode,
+                ["live_language"] = Asr.LiveLanguage,
                 ["silence_hallucination_filter"] = Asr.SilenceHallucinationFilter
             },
             ["prompt_template"] = new Dictionary<string, object> {

@@ -20,6 +20,8 @@
     "lid_hi_threshold": 0.50,
     "lid_switch_hysteresis": 0.08,
     "live_preview_enabled": false,
+    "live_mode": "off",
+    "live_language": "auto",
     "silence_hallucination_filter": true
   },
   "prompt_template": {

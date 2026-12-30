@@ -79,7 +79,7 @@ public sealed class SettingsDialog : Form {
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         TopMost = true;
-        ClientSize = new Size(460, 390);
+        ClientSize = new Size(460, 445);
         BackColor = Color.FromArgb(24, 26, 32);
         ForeColor = Color.FromArgb(241, 245, 249);
         Font = new Font("Segoe UI", 9.2f);
@@ -95,33 +95,45 @@ public sealed class SettingsDialog : Form {
         cboScript.Items.AddRange(new object[] { "devanagari", "latin" });
         cboScript.SelectedItem = cfg.HindiScript;
 
-        var chkWarmBoth = new CheckBox { Text = "Keep both EN & HI packs warm in RAM (0ms switch)", Left = 18, Top = 102, Width = 424, Checked = cfg.Asr.KeepBothPacksWarm };
-        var chkHalluc = new CheckBox { Text = "Filter silence & trailing hallucination artifacts", Left = 18, Top = 128, Width = 424, Checked = cfg.Asr.SilenceHallucinationFilter };
+        Controls.Add(new Label { Text = "Live streaming mode:", Left = 18, Top = 102, Width = 140, Height = 20 });
+        var cboLiveMode = new ComboBox { Left = 165, Top = 99, Width = 165, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = Color.FromArgb(15, 17, 23), ForeColor = Color.White };
+        cboLiveMode.Items.AddRange(new object[] { "off", "preview", "commit_type" });
+        cboLiveMode.SelectedItem = cfg.Asr.LiveMode;
 
-        Controls.Add(new Label { Text = "CPU Threads (1-8):", Left = 18, Top = 160, Width = 140, Height = 20 });
-        var nudThreads = new NumericUpDown { Left = 165, Top = 157, Width = 80, Minimum = 1, Maximum = 8, Value = Math.Clamp(cfg.Asr.NumThreads, 1, 8), BackColor = Color.FromArgb(15, 17, 23), ForeColor = Color.White };
+        var cboLiveLang = new ComboBox { Left = 338, Top = 99, Width = 104, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = Color.FromArgb(15, 17, 23), ForeColor = Color.White };
+        cboLiveLang.Items.AddRange(new object[] { "auto", "en", "hi" });
+        cboLiveLang.SelectedItem = cfg.Asr.LiveLanguage;
 
-        Controls.Add(new Label { Text = "Silence pad (ms):", Left = 260, Top = 160, Width = 105, Height = 20 });
-        var nudPad = new NumericUpDown { Left = 365, Top = 157, Width = 77, Minimum = 100, Maximum = 600, Increment = 50, Value = Math.Clamp(cfg.Asr.PadMs, 100, 600), BackColor = Color.FromArgb(15, 17, 23), ForeColor = Color.White };
+        var chkWarmBoth = new CheckBox { Text = "Keep both EN & HI packs warm in RAM (0ms switch)", Left = 18, Top = 136, Width = 424, Checked = cfg.Asr.KeepBothPacksWarm };
+        var chkHalluc = new CheckBox { Text = "Filter silence & trailing hallucination artifacts", Left = 18, Top = 162, Width = 424, Checked = cfg.Asr.SilenceHallucinationFilter };
 
-        Controls.Add(new Label { Text = "COEXISTENCE WITH GROQWHISPER", Left = 18, Top = 198, Width = 424, Height = 18, ForeColor = Color.FromArgb(251, 191, 36), Font = new Font("Segoe UI Semibold", 8.5f) });
-        var chkDetect = new CheckBox { Text = "Detect running GroqWhisper daemon (read-only mutex check)", Left = 18, Top = 220, Width = 424, Checked = cfg.Coexistence.DetectGroqWhisper };
-        var chkAutoPause = new CheckBox { Text = "Auto-pause Win+D when GroqWhisper starts while running", Left = 18, Top = 246, Width = 424, Checked = cfg.Coexistence.AutoPauseOnConflict };
-        var chkAutoResume = new CheckBox { Text = "Offer to resume Win+D when GroqWhisper exits", Left = 18, Top = 272, Width = 424, Checked = cfg.Coexistence.AutoResumeWhenOtherExits };
+        Controls.Add(new Label { Text = "CPU Threads (1-8):", Left = 18, Top = 194, Width = 140, Height = 20 });
+        var nudThreads = new NumericUpDown { Left = 165, Top = 191, Width = 80, Minimum = 1, Maximum = 8, Value = Math.Clamp(cfg.Asr.NumThreads, 1, 8), BackColor = Color.FromArgb(15, 17, 23), ForeColor = Color.White };
 
-        Controls.Add(new Label { Text = "On startup conflict:", Left = 18, Top = 304, Width = 140, Height = 20 });
-        var cboConflict = new ComboBox { Left = 165, Top = 301, Width = 277, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = Color.FromArgb(15, 17, 23), ForeColor = Color.White };
+        Controls.Add(new Label { Text = "Silence pad (ms):", Left = 260, Top = 194, Width = 105, Height = 20 });
+        var nudPad = new NumericUpDown { Left = 365, Top = 191, Width = 77, Minimum = 100, Maximum = 600, Increment = 50, Value = Math.Clamp(cfg.Asr.PadMs, 100, 600), BackColor = Color.FromArgb(15, 17, 23), ForeColor = Color.White };
+
+        Controls.Add(new Label { Text = "COEXISTENCE WITH GROQWHISPER", Left = 18, Top = 234, Width = 424, Height = 18, ForeColor = Color.FromArgb(251, 191, 36), Font = new Font("Segoe UI Semibold", 8.5f) });
+        var chkDetect = new CheckBox { Text = "Detect running GroqWhisper daemon (read-only mutex check)", Left = 18, Top = 256, Width = 424, Checked = cfg.Coexistence.DetectGroqWhisper };
+        var chkAutoPause = new CheckBox { Text = "Auto-pause Win+D when GroqWhisper starts while running", Left = 18, Top = 282, Width = 424, Checked = cfg.Coexistence.AutoPauseOnConflict };
+        var chkAutoResume = new CheckBox { Text = "Offer to resume Win+D when GroqWhisper exits", Left = 18, Top = 308, Width = 424, Checked = cfg.Coexistence.AutoResumeWhenOtherExits };
+
+        Controls.Add(new Label { Text = "On startup conflict:", Left = 18, Top = 340, Width = 140, Height = 20 });
+        var cboConflict = new ComboBox { Left = 165, Top = 337, Width = 277, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = Color.FromArgb(15, 17, 23), ForeColor = Color.White };
         cboConflict.Items.AddRange(new object[] { "ask", "take_over", "standby", "exit" });
         cboConflict.SelectedItem = cfg.Coexistence.OnStartupConflict;
 
-        var btnSave = new Button { Text = "Save", Left = 266, Top = 344, Width = 90, Height = 30, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(16, 185, 129), ForeColor = Color.FromArgb(15, 23, 42), Font = new Font("Segoe UI Semibold", 9.0f) };
+        var btnSave = new Button { Text = "Save", Left = 266, Top = 394, Width = 90, Height = 30, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(16, 185, 129), ForeColor = Color.FromArgb(15, 23, 42), Font = new Font("Segoe UI Semibold", 9.0f) };
         btnSave.FlatAppearance.BorderSize = 0;
-        var btnCancel = new Button { Text = "Cancel", Left = 362, Top = 344, Width = 80, Height = 30, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(51, 65, 85), ForeColor = Color.White, DialogResult = DialogResult.Cancel };
+        var btnCancel = new Button { Text = "Cancel", Left = 362, Top = 394, Width = 80, Height = 30, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(51, 65, 85), ForeColor = Color.White, DialogResult = DialogResult.Cancel };
         btnCancel.FlatAppearance.BorderSize = 0;
 
         btnSave.Click += (s, e) => {
             cfg.LanguageMode = cboLang.SelectedItem?.ToString() ?? "hinglish_auto";
             cfg.HindiScript = cboScript.SelectedItem?.ToString() ?? "devanagari";
+            cfg.Asr.LiveMode = cboLiveMode.SelectedItem?.ToString() ?? "off";
+            cfg.Asr.LivePreviewEnabled = cfg.Asr.LiveMode != "off";
+            cfg.Asr.LiveLanguage = cboLiveLang.SelectedItem?.ToString() ?? "auto";
             cfg.Asr.KeepBothPacksWarm = chkWarmBoth.Checked;
             cfg.Asr.SilenceHallucinationFilter = chkHalluc.Checked;
             cfg.Asr.NumThreads = (int)nudThreads.Value;
@@ -136,7 +148,7 @@ public sealed class SettingsDialog : Form {
             Close();
         };
 
-        Controls.AddRange(new Control[] { cboLang, cboScript, chkWarmBoth, chkHalluc, nudThreads, nudPad, chkDetect, chkAutoPause, chkAutoResume, cboConflict, btnSave, btnCancel });
+        Controls.AddRange(new Control[] { cboLang, cboScript, cboLiveMode, cboLiveLang, chkWarmBoth, chkHalluc, nudThreads, nudPad, chkDetect, chkAutoPause, chkAutoResume, cboConflict, btnSave, btnCancel });
         AcceptButton = btnSave;
         CancelButton = btnCancel;
     }

@@ -67,6 +67,7 @@ public sealed class WaveRecorder : IDisposable {
 
     public float AudioLevel => _level;
     public bool KeepWarm => _keepWarm;
+    public event Action<float[]>? LiveAudioChunkAvailable;
 
     public WaveRecorder(int preRollMs = 350) {
         int clamped = Math.Clamp(preRollMs, 100, 1000);
@@ -207,9 +208,11 @@ public sealed class WaveRecorder : IDisposable {
         }
         _level = Math.Min(1f, (float)(Math.Sqrt(sum / Math.Max(1, count / 2)) / 32768.0) * 7f);
 
+        bool emitLive = false;
         lock (_lock) {
             if (_recording && _pcmStream is not null) {
                 _pcmStream.Write(data, 0, count);
+                emitLive = LiveAudioChunkAvailable is not null;
             } else if (_keepWarm) {
                 int offset = 0;
                 while (offset < count) {
@@ -219,6 +222,17 @@ public sealed class WaveRecorder : IDisposable {
                     _preRollLen = Math.Min(_preRoll.Length, _preRollLen + chunk);
                     offset += chunk;
                 }
+            }
+        }
+
+        if (emitLive) {
+            int sampleCount = count / 2;
+            if (sampleCount > 0) {
+                float[] pcmF = new float[sampleCount];
+                for (int i = 0; i < sampleCount; i++) {
+                    pcmF[i] = ((short)(data[i * 2] | (data[i * 2 + 1] << 8))) / 32768f;
+                }
+                LiveAudioChunkAvailable?.Invoke(pcmF);
             }
         }
     }

@@ -99,6 +99,13 @@ public sealed class TinyAsrPack : IAsrPackBackend {
         }
     }
 
+    public TinyAsrStreamingSession CreateStreamingSession(string language, int beamSize, bool lowCpu, string contextPhrases, float contextScore) {
+        lock (_lock) {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return new TinyAsrStreamingSession(_handle, language, beamSize, lowCpu, contextPhrases, contextScore);
+        }
+    }
+
     private static void DrainPieces(IntPtr fileHandle, StringBuilder sb) {
         while (true) {
             IntPtr jsonPtr = TinyAsrNative.tinyasr_file_next(fileHandle);
