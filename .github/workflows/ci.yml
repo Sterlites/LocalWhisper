@@ -42,3 +42,23 @@ jobs:
 
       - name: Build LocalWhisper.App (win-x64)
         run: dotnet build src/LocalWhisper.App/LocalWhisper.App.csproj -c Release -r win-x64 --no-self-contained
+
+      - name: Parse-check PowerShell scripts (PS 7 & 5.1)
+        shell: pwsh
+        run: |
+          $script = @'
+          $failed = $false
+          Get-ChildItem scripts/*.ps1 | ForEach-Object {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
+            if ($errors) {
+              $errors | ForEach-Object { Write-Error "$($_.Extent.File):$($_.Extent.StartLineNumber): $($_.Message)" }
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+          Write-Host "All scripts/*.ps1 parsed cleanly."
+          '@
+          Invoke-Expression $script
+          powershell.exe -NoProfile -Command $script
+

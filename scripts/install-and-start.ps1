@@ -186,7 +186,8 @@ try {
         $procs = Get-RunningLocalWhisperProcesses
         if ($running -or $procs.Count -gt 0) {
             $ids = ($procs | ForEach-Object { $_.ProcessId }) -join ", "
-            Write-Host "[RUNNING] LocalWhisper is active$(if ($ids) { " (PID: $ids)" } else { "" })." -ForegroundColor Green
+            $pidSuffix = if ($ids) { " (PID: $ids)" } else { "" }
+            Write-Host "[RUNNING] LocalWhisper is active$pidSuffix." -ForegroundColor Green
             exit 0
         } else {
             Write-Host "[STOPPED] LocalWhisper is not running." -ForegroundColor DarkGray
