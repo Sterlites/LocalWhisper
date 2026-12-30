@@ -41,7 +41,7 @@ Test("HotkeySpec parses Win+D and Win+Shift+D", () => {
 });
 
 Test("AppConfig loads defaults and validates pack_hi", () => {
-    string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+    string repoRoot = AppRootResolver.Resolve(AppContext.BaseDirectory, Environment.CurrentDirectory);
     var cfg = AppConfig.LoadEffective(repoRoot);
     AssertEq("hinglish_auto", cfg.LanguageMode);
     AssertEq("models/hi-mr-ur.tzf.gz", cfg.Asr.PackHi);
@@ -51,13 +51,19 @@ Test("AppConfig loads defaults and validates pack_hi", () => {
 });
 
 Test("ModelManifest verifies all bundled models against SHA-256", () => {
-    string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+    string repoRoot = AppRootResolver.Resolve(AppContext.BaseDirectory, Environment.CurrentDirectory);
     var manifest = ModelManifest.Load(Path.Combine(repoRoot, "models", "manifest.json"));
     AssertTrue(manifest is not null, "manifest missing");
     var res = manifest!.Verify(repoRoot, skipCache: true);
     AssertEq(0, res.MismatchedFiles.Count, "checksum mismatch: " + string.Join(", ", res.MismatchedFiles));
     AssertEq(0, res.MissingFiles.Count, "missing required bundle file: " + string.Join(", ", res.MissingFiles));
     AssertTrue(res.AllValid && res.CheckedCount == 6, $"expected all 6 bundle files valid, got {res.CheckedCount} ({res.Summary})");
+});
+
+Test("AppRootResolver locates repo root from nested bin directory", () => {
+    string repoRoot = AppRootResolver.Resolve(AppContext.BaseDirectory, Environment.CurrentDirectory);
+    AssertTrue(File.Exists(Path.Combine(repoRoot, "models", "en-ru-uk.tzf.gz")), "en pack missing at resolved root");
+    AssertTrue(File.Exists(Path.Combine(repoRoot, "models", "hi-mr-ur.tzf.gz")), "hi pack missing at resolved root");
 });
 
 Test("GlossaryEngine applies exact casing and Devanagari alias rescue", () => {

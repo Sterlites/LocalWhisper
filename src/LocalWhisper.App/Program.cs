@@ -1,9 +1,11 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 using LocalWhisper.App.Coexistence;
 using LocalWhisper.App.UI;
+using LocalWhisper.Core.Asr;
 using LocalWhisper.Core.Coexistence;
 using LocalWhisper.Core.Config;
 
@@ -20,7 +22,20 @@ internal static class Program {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 
-        string appDir = AppContext.BaseDirectory;
+        string appDir = AppRootResolver.Resolve(AppContext.BaseDirectory, Environment.CurrentDirectory);
+        NativeLibrary.SetDllImportResolver(typeof(TinyAsrNative).Assembly, (name, assembly, searchPath) => {
+            if (!string.Equals(name, TinyAsrNative.LibraryName, StringComparison.OrdinalIgnoreCase)) return IntPtr.Zero;
+            string[] candidates = {
+                Path.Combine(AppContext.BaseDirectory, "tinyasr.dll"),
+                Path.Combine(appDir, "native", "win-x64", "tinyasr.dll"),
+                Path.Combine(appDir, "tinyasr.dll")
+            };
+            foreach (string path in candidates) {
+                if (File.Exists(path) && NativeLibrary.TryLoad(path, out IntPtr handle)) return handle;
+            }
+            return IntPtr.Zero;
+        });
+
         var cfg = AppConfig.LoadEffective(appDir);
         bool startStandby = false;
 

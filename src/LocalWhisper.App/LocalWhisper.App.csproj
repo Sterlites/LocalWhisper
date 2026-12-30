@@ -25,5 +25,6 @@
     <None Include="..\..\glossary.txt" CopyToOutputDirectory="PreserveNewest" Link="glossary.txt" />
     <None Include="..\..\prompts\offline_templates.md" CopyToOutputDirectory="PreserveNewest" Link="prompts\offline_templates.md" />
     <None Include="..\..\models\manifest.json" CopyToOutputDirectory="PreserveNewest" Link="models\manifest.json" />
+    <None Include="..\..\models\*.gz" CopyToOutputDirectory="Never" CopyToPublishDirectory="PreserveNewest" Link="models\%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

@@ -62,24 +62,40 @@ TinyASR's C API v10 accepts **exactly one language code per recognition session*
 
 ## Quick Start
 
-### 1. Clone & Verify Integrity
+### One-Click Install & Start (Recommended — Windows 10/11 x64)
+1. Clone the repository (or extract the ZIP):
+   ```powershell
+   git clone https://github.com/Sterlites/LocalWhisper.git
+   ```
+2. Double-click **`Install-LocalWhisper.cmd`** (first time):
+   - Unblocks downloaded files, verifies all 6 SHA-256 checksums, installs `.NET 8` via `winget` if missing, builds `LocalWhisper.App`, creates **Desktop** and **Start Menu** shortcuts (plus optional **Start with Windows**), and launches straight into your system tray.
+3. Anytime after that, double-click **`Start-LocalWhisper.cmd`** (or your Desktop shortcut) for an instant, windowless launch.
+   - To remove shortcuts cleanly: double-click **`Uninstall-LocalWhisper.cmd`**.
+
+> **Why does the launcher use `dotnet LocalWhisper.dll`?** On Windows machines with strict Smart App Control, AppLocker, or antivirus rules, freshly compiled *unsigned* `.NET` apphost `.exe` files can fail with `Win32Exception (5): Access is denied`. Launching via the Microsoft-signed `dotnet.exe` host avoids that block automatically (zero console window).
+
+### Manual CLI (Developers)
 ```powershell
-git clone https://github.com/Sterlites/LocalWhisper.git
-cd LocalWhisper
 ./scripts/verify-bundle.ps1
-```
-
-All 5 quantized models live in `models/` with pinned SHA-256 checksums in [`models/manifest.json`](models/manifest.json). The Windows x64 runtime (`native/win-x64/tinyasr.dll`) is compiled reproducibly by [`.github/workflows/build-native-win.yml`](.github/workflows/build-native-win.yml) with static CRT (`/MT`) so no VC++ Redistributable is needed.
-
-### 2. Build & Run (Windows 10/11 x64, .NET 8 SDK)
-```powershell
 dotnet build LocalWhisper.sln -c Release
-dotnet run --project src/LocalWhisper.Tests/LocalWhisper.Tests.csproj -c Release
-dotnet run --project src/LocalWhisper.App/LocalWhisper.App.csproj -c Release -r win-x64
+
+# Run via signed dotnet host (avoids Win32 error 5 on unsigned apphost .exe files)
+dotnet src/LocalWhisper.Tests/bin/Release/net8.0/LocalWhisper.Tests.dll
+dotnet src/LocalWhisper.App/bin/Release/net8.0-windows/win-x64/LocalWhisper.dll
 ```
 
-### 3. Verify Zero Network Egress (Optional)
-While `LocalWhisper.exe` is running, run the included socket monitor:
+### Troubleshooting: `Win32Exception (5): Access is denied`
+If `dotnet run` fails to start `LocalWhisper.Tests.exe` or `LocalWhisper.exe` with `Access is denied` (error 5):
+1. Use **`Install-LocalWhisper.cmd`** / **`Start-LocalWhisper.cmd`** (runs via signed `dotnet.exe`).
+2. Or run the compiled `.dll` directly:
+   ```powershell
+   dotnet src/LocalWhisper.Tests/bin/Release/net8.0/LocalWhisper.Tests.dll
+   dotnet src/LocalWhisper.App/bin/Release/net8.0-windows/win-x64/LocalWhisper.dll
+   ```
+3. If your endpoint AV still blocks newly compiled files on `D:\`, check Windows Security → **Protection history** (or Controlled Folder Access) and allow your `LocalWhisper` folder.
+
+### Verify Zero Network Egress (Optional)
+While LocalWhisper is running, run the included socket monitor:
 ```powershell
 ./scripts/verify-airgap.ps1
 ```
