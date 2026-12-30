@@ -22,6 +22,7 @@ public sealed class TrayDaemon : ApplicationContext {
     private const int WH_KEYBOARD_LL = 13;
     private const int WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101, WM_SYSKEYDOWN = 0x0104, WM_SYSKEYUP = 0x0105;
     private const uint LLKHF_INJECTED = 0x10;
+    private const uint KEYEVENTF_KEYUP = 0x0002;
     private const byte VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12, VK_ESCAPE = 0x1B, VK_LWIN = 0x5B, VK_RWIN = 0x5C, VK_MASK = 0xE8;
 
     private delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -31,6 +32,7 @@ public sealed class TrayDaemon : ApplicationContext {
     [DllImport("user32.dll", SetLastError = true)] private static extern bool UnhookWindowsHookEx(IntPtr hhk);
     [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
+    [DllImport("user32.dll")] private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
     [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr hIcon);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string? lpModuleName);
 
@@ -471,6 +473,7 @@ public sealed class TrayDaemon : ApplicationContext {
                     if (_promptHotkeyActive && kb.vkCode == _promptHotkey.VkCode && _promptHotkey.ModifiersMatch(win, ctrl, alt, shift)) {
                         if (!_promptKeyDown && !_normalKeyDown) {
                             _promptKeyDown = true; _suppressPromptKeyUp = true;
+                            if (_promptHotkey.NeedWin) { keybd_event(VK_MASK, 0, 0, UIntPtr.Zero); keybd_event(VK_MASK, 0, KEYEVENTF_KEYUP, UIntPtr.Zero); }
                             SafeUi(() => ToggleRecording(true));
                         }
                         return (IntPtr)1;
@@ -478,6 +481,7 @@ public sealed class TrayDaemon : ApplicationContext {
                     if (kb.vkCode == _normalHotkey.VkCode && _normalHotkey.ModifiersMatch(win, ctrl, alt, shift)) {
                         if (!_normalKeyDown && !_promptKeyDown) {
                             _normalKeyDown = true; _suppressNormalKeyUp = true;
+                            if (_normalHotkey.NeedWin) { keybd_event(VK_MASK, 0, 0, UIntPtr.Zero); keybd_event(VK_MASK, 0, KEYEVENTF_KEYUP, UIntPtr.Zero); }
                             SafeUi(() => ToggleRecording(false));
                         }
                         return (IntPtr)1;
