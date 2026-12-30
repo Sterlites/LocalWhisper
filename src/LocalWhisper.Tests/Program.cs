@@ -1,0 +1,183 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using LocalWhisper.Core.Asr;
+using LocalWhisper.Core.Coexistence;
+using LocalWhisper.Core.Config;
+using LocalWhisper.Core.Diagnostics;
+using LocalWhisper.Core.Prompt;
+
+int passed = 0;
+int failed = 0;
+
+void Test(string name, Action body) {
+    try {
+        body();
+        Console.WriteLine($"[PASS] {name}");
+        passed++;
+    } catch (Exception ex) {
+        Console.WriteLine($"[FAIL] {name}: {ex.Message}");
+        failed++;
+    }
+}
+
+void AssertEq<T>(T expected, T actual, string msg = "") {
+    if (!EqualityComparer<T>.Default.Equals(expected, actual)) {
+        throw new Exception($"{msg} Expected=<{expected}> Actual=<{actual}>".Trim());
+    }
+}
+
+void AssertTrue(bool cond, string msg) {
+    if (!cond) throw new Exception(msg);
+}
+
+Test("HotkeySpec parses Win+D and Win+Shift+D", () => {
+    var normal = HotkeySpec.Parse("Win+D");
+    var prompt = HotkeySpec.Parse("Win+Shift+D");
+    AssertTrue(normal.Valid && normal.NeedWin && !normal.NeedShift && normal.VkCode == 'D', "normal invalid");
+    AssertTrue(prompt.Valid && prompt.NeedWin && prompt.NeedShift && prompt.VkCode == 'D', "prompt invalid");
+    AssertTrue(!normal.SameBindingAs(prompt), "should not collide");
+    AssertTrue(normal.ModifiersMatch(true, false, false, false), "mods mismatch");
+});
+
+Test("AppConfig loads defaults and validates pack_hi", () => {
+    string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+    var cfg = AppConfig.LoadEffective(repoRoot);
+    AssertEq("hinglish_auto", cfg.LanguageMode);
+    AssertEq("models/hi-mr-ur.tzf.gz", cfg.Asr.PackHi);
+    AssertEq("models/en-ru-uk.tzf.gz", cfg.Asr.PackEn);
+    AssertEq(250, cfg.Asr.PadMs);
+    AssertTrue(cfg.Coexistence.DetectGroqWhisper, "coexistence should default ON");
+});
+
+Test("ModelManifest verifies all bundled models against SHA-256", () => {
+    string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+    var manifest = ModelManifest.Load(Path.Combine(repoRoot, "models", "manifest.json"));
+    AssertTrue(manifest is not null, "manifest missing");
+    var res = manifest!.Verify(repoRoot, skipCache: true);
+    // tinyasr.dll is built by Windows CI workflow; all 5 model packs must be present and valid!
+    AssertEq(0, res.MismatchedFiles.Count, "checksum mismatch: " + string.Join(", ", res.MismatchedFiles));
+    AssertTrue(res.CheckedCount >= 5, $"expected >=5 checked models, got {res.CheckedCount}");
+    foreach (string missing in res.MissingFiles) {
+        AssertEq("native/win-x64/tinyasr.dll", missing, "unexpected missing file");
+    }
+});
+
+Test("GlossaryEngine applies exact casing and Devanagari alias rescue", () => {
+    var g = GlossaryEngine.Parse("""
+        # comment
+        Antigravity
+        Claude Code
+        PR
+        anti-gravity -> Antigravity
+        एंटीग्रेविटी -> Antigravity
+        पीआर -> PR
+        गिटहब -> GitHub
+        """);
+    string out1 = g.ApplyPostCorrections("ask anti-gravity and claude code to open a pr");
+    AssertEq("ask Antigravity and Claude Code to open a PR", out1);
+
+    string out2 = g.ApplyPostCorrections("एंटीग्रेविटी पर गिटहब पीआर खोलो");
+    AssertEq("Antigravity पर GitHub PR खोलो", out2);
+});
+
+Test("HiScriptTransliterator converts Devanagari while keeping English intact", () => {
+    string hi = HiScriptTransliterator.ToLatin("नमस्ते Antigravity, कल meeting बंद है।");
+    AssertTrue(hi.Contains("Antigravity", StringComparison.Ordinal), $"lost English: {hi}");
+    AssertTrue(hi.Contains("meeting", StringComparison.Ordinal), $"lost English: {hi}");
+    AssertTrue(!HiScriptTransliterator.ContainsDevanagari(hi), $"Devanagari left over: {hi}");
+    AssertTrue(hi.EndsWith('.'), $"danda should become period: {hi}");
+});
+
+Test("HallucinationFilter blocks silence and trailing artifacts", () => {
+    float[] silence = new float[16000];
+    AssertTrue(!HallucinationFilter.HasMeaningfulSpeechEnergy(silence), "silence flagged as speech");
+
+    var res1 = HallucinationFilter.Clean("Hvala.", 0.9, 1.5, true);
+    AssertTrue(res1.Filtered && res1.CleanedText == "", "isolated artifact not dropped");
+
+    var res2 = HallucinationFilter.Clean("Let us deploy now. Thank you.", 5.0, 2.0, true);
+    AssertTrue(res2.Filtered && res2.CleanedText == "Let us deploy now.", $"unexpected clean: {res2.CleanedText}");
+});
+
+Test("ClauseSplitter segments two speech clauses separated by pause", () => {
+    float[] pcm = new float[16000 * 3]; // 3s
+    for (int i = 1600; i < 14400; i++) pcm[i] = 0.2f * MathF.Sin(i * 0.1f);      // 0.1s..0.9s
+    for (int i = 24000; i < 40000; i++) pcm[i] = 0.2f * MathF.Sin(i * 0.1f);     // 1.5s..2.5s (0.6s pause)
+    var clauses = ClauseSplitter.SplitByPauses(pcm, minPauseMs: 350, minClauseMs: 400);
+    AssertEq(2, clauses.Count, "expected 2 clauses");
+});
+
+Test("LanguageRouter routes Hinglish clauses with hysteresis & alias rescue", () => {
+    var en = new FakePack("en", "Hello world");
+    var hi = new FakePack("hi", "एंटीग्रेविटी पर पीआर खोलो");
+    int call = 0;
+    var lid = new FakeLid(() => call++ == 0 ? new LidResult("en", 0.90f, true) : new LidResult("hi", 0.88f, true));
+    var g = GlossaryEngine.Parse("एंटीग्रेविटी -> Antigravity\nपीआर -> PR");
+    var router = new LanguageRouter(() => en, () => hi, lid, g);
+
+    float[] pcm = new float[16000 * 3];
+    for (int i = 1600; i < 14400; i++) pcm[i] = 0.2f * MathF.Sin(i * 0.1f);
+    for (int i = 24000; i < 40000; i++) pcm[i] = 0.2f * MathF.Sin(i * 0.1f);
+
+    var outcome = router.Transcribe(pcm, new LanguageRouterOptions {
+        LanguageMode = "hinglish_auto",
+        HindiScript = "devanagari",
+        PadMs = 250
+    });
+    AssertEq("hinglish", outcome.LanguageSummary);
+    AssertEq(2, outcome.ClauseCount);
+    AssertEq("Hello world Antigravity पर PR खोलो", outcome.Text);
+});
+
+Test("OfflinePromptFormatter detects targets and strips routing phrases", () => {
+    var fmt = new OfflinePromptFormatter();
+    var res = fmt.Format("this is for Antigravity, fix the parser bug");
+    AssertEq("Antigravity", res.DetectedTarget);
+    AssertEq("coding_agent", res.TemplateGroup);
+    AssertTrue(res.FinalPrompt.Contains("Fix the parser bug", StringComparison.Ordinal), "body missing");
+    AssertTrue(!res.FinalPrompt.Contains("this is for Antigravity", StringComparison.OrdinalIgnoreCase), "routing phrase leaked");
+});
+
+Test("ConflictStateMachine handles both launch orders", () => {
+    AssertEq(ConflictAction.ShowStartupDialog, ConflictStateMachine.Evaluate(new ConflictEvaluationInput(
+        OtherDaemonRunning: true, WasOtherDaemonRunning: false, IsStartup: true,
+        SelfPaused: false, DetectEnabled: true, AutoPauseOnConflict: true,
+        AutoResumeWhenOtherExits: false, OnStartupConflictPolicy: "ask")));
+
+    AssertEq(ConflictAction.AutoPauseAndNotify, ConflictStateMachine.Evaluate(new ConflictEvaluationInput(
+        OtherDaemonRunning: true, WasOtherDaemonRunning: false, IsStartup: false,
+        SelfPaused: false, DetectEnabled: true, AutoPauseOnConflict: true,
+        AutoResumeWhenOtherExits: false, OnStartupConflictPolicy: "ask")));
+
+    AssertEq(ConflictAction.OfferResume, ConflictStateMachine.Evaluate(new ConflictEvaluationInput(
+        OtherDaemonRunning: false, WasOtherDaemonRunning: true, IsStartup: false,
+        SelfPaused: true, DetectEnabled: true, AutoPauseOnConflict: true,
+        AutoResumeWhenOtherExits: true, OnStartupConflictPolicy: "ask")));
+
+    AssertTrue(ConflictStateMachine.IsGroqWhisperCommandLine("pwsh -File C:\\Apps\\GroqWhisper\\GroqWhisper.ps1"), "should detect GroqWhisper.ps1");
+    AssertTrue(!ConflictStateMachine.IsGroqWhisperCommandLine("pwsh -File other.ps1"), "should not flag unrelated ps1");
+});
+
+Test("LocalTelemetryEngine guarantees 0 bytes external egress", () => {
+    var tel = new LocalTelemetryEngine();
+    tel.Record(180, 4.0, "hello world offline");
+    var snap = tel.GetSnapshot("hinglish_auto", "EN+HI+LID", 240);
+    AssertEq(0L, snap.BytesSentExternal);
+    AssertEq(1, snap.DailyClips);
+    AssertEq(3, snap.DailyWords);
+});
+
+Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
+return failed == 0 ? 0 : 1;
+
+sealed class FakePack(string id, string text) : IAsrPackBackend {
+    public string PackId => id;
+    public string Transcribe(ReadOnlySpan<float> pcm, string lang, int beam, string ctx, float score) => text;
+    public void Dispose() { }
+}
+
+sealed class FakeLid(Func<LidResult> next) : ILanguageDetectorBackend {
+    public LidResult Detect(ReadOnlySpan<float> pcm, string candidatesCsv) => next();
+    public void Dispose() { }
+}

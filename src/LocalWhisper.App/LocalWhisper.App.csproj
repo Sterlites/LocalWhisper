@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>12</LangVersion>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AssemblyName>LocalWhisper</AssemblyName>
+    <RootNamespace>LocalWhisper.App</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LocalWhisper.Core\LocalWhisper.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Copy prebuilt native runtime & config/prompts next to LocalWhisper.exe on build/publish -->
+    <None Include="..\..\native\win-x64\tinyasr.dll" Condition="Exists('..\..\native\win-x64\tinyasr.dll')" CopyToOutputDirectory="PreserveNewest" Link="tinyasr.dll" />
+    <None Include="..\..\config.json" CopyToOutputDirectory="PreserveNewest" Link="config.json" />
+    <None Include="..\..\glossary.txt" CopyToOutputDirectory="PreserveNewest" Link="glossary.txt" />
+    <None Include="..\..\prompts\offline_templates.md" CopyToOutputDirectory="PreserveNewest" Link="prompts\offline_templates.md" />
+    <None Include="..\..\models\manifest.json" CopyToOutputDirectory="PreserveNewest" Link="models\manifest.json" />
+  </ItemGroup>
+</Project>

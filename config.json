@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "hotkey_normal": "Win+D",
+  "hotkey_prompt": "Win+Shift+D",
+  "language_mode": "hinglish_auto",
+  "hindi_script": "devanagari",
+  "asr": {
+    "pack_en": "models/en-ru-uk.tzf.gz",
+    "pack_hi": "models/hi-mr-ur.tzf.gz",
+    "tinylid_model": "models/tinylid.bin.gz",
+    "tinypar_model": "models/tinypar.tpar.gz",
+    "vad_model": "models/silero_vad.onnx.gz",
+    "keep_both_packs_warm": true,
+    "num_threads": 4,
+    "beam_size": 4,
+    "pad_ms": 250,
+    "context_bias_score": 2.0,
+    "vad_clause_pause_ms": 350,
+    "vad_min_clause_ms": 400,
+    "lid_hi_threshold": 0.50,
+    "lid_switch_hysteresis": 0.08,
+    "live_preview_enabled": false,
+    "silence_hallucination_filter": true
+  },
+  "prompt_template": {
+    "enabled": true,
+    "save_raw_to_winv": true
+  },
+  "audio": {
+    "always_warm_mic": true,
+    "preroll_ms": 350,
+    "save_last_wav": false
+  },
+  "delivery": {
+    "use_ghost_paste": true
+  },
+  "coexistence": {
+    "detect_groq_whisper": true,
+    "poll_interval_ms": 2500,
+    "auto_pause_on_conflict": true,
+    "auto_resume_when_other_exits": false,
+    "on_startup_conflict": "ask"
+  },
+  "privacy": {
+    "log_transcripts_to_disk": false,
+    "transient_log_idle_clear_min": 30
+  }
+}

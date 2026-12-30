@@ -1,0 +1,51 @@
+name: Build Native TinyASR (Windows x64)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-native-win.yml"
+      - "scripts/build-tinyasr-win.ps1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-win-x64:
+    runs-on: windows-latest
+    env:
+      TINYASR_REPO: https://github.com/dkaraush/tinyasr.git
+      TINYASR_COMMIT: c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+
+    steps:
+      - name: Checkout LocalWhisper
+        uses: actions/checkout@v4
+
+      - name: Install Rust MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build tinyasr.dll (static CRT /MT)
+        shell: pwsh
+        run: |
+          ./scripts/build-tinyasr-win.ps1 -UpstreamRepo $env:TINYASR_REPO -CommitSha $env:TINYASR_COMMIT
+
+      - name: Upload tinyasr.dll artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyasr-win-x64
+          path: native/win-x64/
+
+      - name: Commit updated native binary and manifest
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add native/win-x64/ models/manifest.json
+          if (git diff --cached --quiet) {
+            Write-Host "No native binary changes to commit."
+            exit 0
+          }
+          git commit -m "chore(native): rebuild tinyasr.dll ($($env:TINYASR_COMMIT.Substring(0, 7)))"
+          git push

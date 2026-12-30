@@ -1,0 +1,20 @@
+# Build outputs
+bin/
+obj/
+out/
+publish/
+*.user
+*.suo
+.vs/
+.vscode/
+
+# User-local runtime config & privacy logs (never commit)
+config.local.json
+*.log
+last_capture.wav
+telemetry.dat
+*.tmp
+
+# Scratch / local builds
+_tmp/
+target/
