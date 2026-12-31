@@ -12,12 +12,13 @@ Open-sourced by **[Sterlites.com](https://sterlites.com)** — instant desktop-c
 
 ---
 
-## One-Click Download (Portable Windows x64)
+## One-Click Download — Just Download & Run (Windows x64)
 
-Download the latest single-file executable directly from GitHub Releases — no installer, no `.NET` runtime, no VC++ Redistributable, and no DLLs required:
+> **Single Portable Executable — Zero Setup Required:** Download [`LocalWhisper.exe`](https://github.com/Sterlites/LocalWhisper/releases/latest/download/LocalWhisper.exe) and double-click it directly on Windows 10/11 x64. **No installation, no setup wizard, no internet connection, no API keys, no external LLM, no GPU, no `.NET` runtime, no VC++ Redistributable, and no external DLLs** are required — all speech recognition models are embedded inside the single `.exe`.
 
-- **Download:** [`LocalWhisper.exe`](https://github.com/Sterlites/LocalWhisper/releases/latest/download/LocalWhisper.exe)
+- **Direct Download (Latest Release):** [`LocalWhisper.exe`](https://github.com/Sterlites/LocalWhisper/releases/latest/download/LocalWhisper.exe)
 - **SHA-256 Checksum:** [`LocalWhisper.exe.sha256`](https://github.com/Sterlites/LocalWhisper/releases/latest/download/LocalWhisper.exe.sha256)
+- **All Releases:** [GitHub Releases](https://github.com/Sterlites/LocalWhisper/releases)
 
 Verify integrity in PowerShell before running:
 
