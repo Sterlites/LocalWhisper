@@ -97,8 +97,7 @@ pub fn resolve_data_dir() -> PathBuf {
 }
 
 pub fn load_config(data_dir: &Path) -> AppConfig {
-    let local_json = fs::read_to_string(data_dir.join("config.local.json")).ok();
-    AppConfig::load_from_strings(embedded::DEFAULT_CONFIG_JSON, local_json.as_deref())
+    AppConfig::load_with_embedded_defaults(embedded::DEFAULT_CONFIG_JSON, Some(data_dir))
 }
 
 pub fn load_glossary(data_dir: &Path) -> GlossaryEngine {
