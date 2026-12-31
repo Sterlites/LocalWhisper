@@ -5,9 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
-use windows::Win32::System::Threading::OpenMutexW;
+use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
 
-const SYNCHRONIZE: u32 = 0x0010_0000;
+const SYNCHRONIZE: SYNCHRONIZATION_ACCESS_RIGHTS = SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
 
 pub const GROQ_WHISPER_MUTEX: &str = r"Local\GroqWhisperWinD_SingleInstance";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -25,7 +25,7 @@ pub fn is_groq_whisper_mutex_present() -> bool {
             }
             true
         }
-        Err(_) => { unsafe { GetLastError() } == ERROR_ACCESS_DENIED }
+        Err(_) => unsafe { GetLastError() == ERROR_ACCESS_DENIED },
     }
 }
 
