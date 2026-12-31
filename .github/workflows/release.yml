@@ -1,0 +1,158 @@
+name: Release LocalWhisper.exe
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "rust/**"
+      - "models/**"
+      - "config.json"
+      - "glossary.txt"
+      - "prompts/**"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "SemVer bump override (auto uses Conventional Commits)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  compute-version:
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.semver.outputs.should_release }}
+      version: ${{ steps.semver.outputs.version }}
+      tag: ${{ steps.semver.outputs.tag }}
+    steps:
+      - name: Checkout full git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next SemVer from Conventional Commits
+        id: semver
+        env:
+          INPUT_BUMP: ${{ github.event.inputs.bump || 'auto' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          LAST_TAG=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)
+
+          if [ -z "$LAST_TAG" ]; then
+            NEXT_VER="0.1.0"
+            if [ "$INPUT_BUMP" = "major" ]; then NEXT_VER="1.0.0"; fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "version=$NEXT_VER" >> "$GITHUB_OUTPUT"
+            echo "tag=v$NEXT_VER" >> "$GITHUB_OUTPUT"
+            echo "No prior v* tag found -> starting at v$NEXT_VER"
+            exit 0
+          fi
+
+          COMMITS=$(git log "${LAST_TAG}..HEAD" --pretty=format:"%s%n%b" -- rust/ models/ config.json glossary.txt prompts/ .github/workflows/release.yml)
+          if [ -z "$COMMITS" ] && [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "No qualifying commits since $LAST_TAG; skipping release."
+            exit 0
+          fi
+
+          CUR="${LAST_TAG#v}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$CUR"
+
+          BUMP="$INPUT_BUMP"
+          if [ "$BUMP" = "auto" ]; then
+            if echo "$COMMITS" | grep -qE '(^[a-z]+(\([^)]+\))?!:|BREAKING CHANGE:)'; then
+              BUMP="major"
+            elif echo "$COMMITS" | grep -qE '^feat(\([^)]+\))?:'; then
+              BUMP="minor"
+            else
+              BUMP="patch"
+            fi
+          fi
+
+          case "$BUMP" in
+            major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+            patch) PATCH=$((PATCH + 1)) ;;
+          esac
+
+          NEXT_VER="${MAJOR}.${MINOR}.${PATCH}"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "version=$NEXT_VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$NEXT_VER" >> "$GITHUB_OUTPUT"
+          echo "Computed $LAST_TAG -> v$NEXT_VER ($BUMP)"
+
+  build-and-publish:
+    needs: compute-version
+    if: needs.compute-version.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout LocalWhisper
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust stable (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build LocalWhisper.exe v${{ needs.compute-version.outputs.version }}
+        working-directory: rust
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          LOCALWHISPER_VERSION: ${{ needs.compute-version.outputs.version }}
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc --bin LocalWhisper
+
+      - name: Verify zero non-OS DLL imports & generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $exe = "rust/target/x86_64-pc-windows-msvc/release/LocalWhisper.exe"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse | Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1
+          $out = & $dumpbin.FullName /dependents $exe
+          $dlls = $out | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\.dll$' }
+          $forbidden = $dlls | Where-Object { $_ -match 'tinyasr|VCRUNTIME|MSVCP|UCRTBASE|api-ms-win-crt' }
+          if ($forbidden) {
+            throw "Forbidden DLL dependency detected: $($forbidden -join ', ')"
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Force $exe "dist/LocalWhisper.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 "dist/LocalWhisper.exe").Hash.ToLowerInvariant()
+          "$hash  LocalWhisper.exe`n" | Set-Content -NoNewline -Encoding ASCII "dist/LocalWhisper.exe.sha256"
+          Write-Host "Release artifact ready: dist/LocalWhisper.exe (sha256=$hash)"
+
+      - name: Tag and publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.compute-version.outputs.tag }}
+          RELEASE_VER: ${{ needs.compute-version.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "$env:RELEASE_TAG" -m "Release LocalWhisper $env:RELEASE_TAG"
+          git push origin "$env:RELEASE_TAG"
+
+          gh release create "$env:RELEASE_TAG" `
+            dist/LocalWhisper.exe `
+            dist/LocalWhisper.exe.sha256 `
+            --title "LocalWhisper $env:RELEASE_TAG" `
+            --generate-notes

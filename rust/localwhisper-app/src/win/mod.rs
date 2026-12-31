@@ -1,0 +1,423 @@
+pub mod audio;
+pub mod coexistence;
+pub mod delivery;
+pub mod hotkey;
+pub mod ui;
+
+use crate::embedded;
+use crate::tinyasr_ffi::{StaticStreamingSession, StaticTinyAsrPack, StaticTinyLid};
+use localwhisper_core::coexistence::{
+    ConflictAction, ConflictChoice, ConflictEvaluationInput, ConflictStateMachine,
+};
+use localwhisper_core::config::AppConfig;
+use localwhisper_core::diagnostics::{LocalTelemetryEngine, PrivacyLogManager};
+use localwhisper_core::glossary::GlossaryEngine;
+use localwhisper_core::hotkey::HotkeySpec;
+use localwhisper_core::prompt::OfflinePromptFormatter;
+use localwhisper_core::root_resolver::AppRootResolver;
+use localwhisper_core::router::{LanguageRouter, LanguageRouterOptions};
+use localwhisper_core::transliterator::HiScriptTransliterator;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+
+pub const SINGLE_INSTANCE_MUTEX: &str = r"Local\LocalWhisperWinD_SingleInstance";
+
+pub struct RuntimeEngine {
+    pub en_pack: StaticTinyAsrPack,
+    pub hi_pack: Option<StaticTinyAsrPack>,
+    pub lid: StaticTinyLid,
+}
+
+impl RuntimeEngine {
+    pub fn active_packs_label(&self) -> String {
+        if self.hi_pack.is_some() {
+            "EN+HI+LID+PAR+VAD".into()
+        } else {
+            "EN+LID+PAR+VAD".into()
+        }
+    }
+}
+
+pub struct AppState {
+    pub data_dir: PathBuf,
+    pub config: AppConfig,
+    pub glossary: GlossaryEngine,
+    pub formatter: OfflinePromptFormatter,
+    pub logs: PrivacyLogManager,
+    pub telemetry: LocalTelemetryEngine,
+    pub recorder: audio::WaveRecorder,
+    pub engine: Option<Arc<RuntimeEngine>>,
+    pub paused: bool,
+    pub recording: bool,
+    pub prompt_mode: bool,
+    pub rec_start: Option<Instant>,
+    pub target_hwnd: HWND,
+    pub last_error: Option<String>,
+    pub was_other_daemon_running: bool,
+    pub live_session: Option<StaticStreamingSession>,
+    pub live_focus_lost: bool,
+}
+
+pub fn current_process_ram_mb() -> f64 {
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+        if GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+        .is_ok()
+        {
+            return pmc.WorkingSetSize as f64 / (1024.0 * 1024.0);
+        }
+    }
+    0.0
+}
+
+pub fn resolve_data_dir() -> PathBuf {
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let lad = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    AppRootResolver::resolve_writable_data_dir(&exe_dir, lad.as_deref())
+}
+
+pub fn load_glossary(data_dir: &Path) -> GlossaryEngine {
+    let custom = data_dir.join("glossary.txt");
+    if custom.is_file() {
+        GlossaryEngine::load_from_file(&custom)
+    } else {
+        GlossaryEngine::parse(embedded::DEFAULT_GLOSSARY_TXT)
+    }
+}
+
+pub fn load_formatter(data_dir: &Path) -> OfflinePromptFormatter {
+    let custom = data_dir.join("prompts").join("offline_templates.md");
+    if custom.is_file() {
+        OfflinePromptFormatter::load_from_file(&custom)
+    } else {
+        OfflinePromptFormatter::from_markdown(embedded::DEFAULT_OFFLINE_TEMPLATES_MD)
+    }
+}
+
+pub fn run() {
+    let mutex_name: Vec<u16> = SINGLE_INSTANCE_MUTEX
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mutex_handle: HANDLE =
+        match unsafe { CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())) } {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(mutex_handle);
+        }
+        return;
+    }
+
+    let data_dir = resolve_data_dir();
+    let cfg = AppConfig::load_with_embedded_defaults(
+        embedded::DEFAULT_CONFIG_JSON,
+        Some(&data_dir),
+    );
+    let logs = PrivacyLogManager::new(&data_dir);
+    logs.purge_transient_logs();
+    logs.log_daemon(&format!(
+        "STARTUP version={} tinyasr_api=v{}",
+        embedded::APP_VERSION,
+        crate::tinyasr_ffi::api_version()
+    ));
+
+    // Startup coexistence check with GroqWhisper
+    let mut start_standby = false;
+    let other_running = cfg.coexistence.detect_groq_whisper
+        && coexistence::is_groq_whisper_mutex_present();
+    if other_running {
+        let action = ConflictStateMachine::evaluate(&ConflictEvaluationInput {
+            other_daemon_running: true,
+            was_other_daemon_running: false,
+            is_startup: true,
+            self_paused: false,
+            detect_enabled: cfg.coexistence.detect_groq_whisper,
+            auto_pause_on_conflict: cfg.coexistence.auto_pause_on_conflict,
+            auto_resume_when_other_exits: cfg.coexistence.auto_resume_when_other_exits,
+            on_startup_conflict_policy: cfg.coexistence.on_startup_conflict.clone(),
+        });
+        match action {
+            ConflictAction::ExitImmediately => {
+                unsafe { let _ = CloseHandle(mutex_handle); }
+                return;
+            }
+            ConflictAction::StartInStandby => start_standby = true,
+            ConflictAction::TakeOverImmediately => {
+                coexistence::stop_groq_whisper_and_wait(&logs, 4000);
+            }
+            ConflictAction::ShowStartupDialog => {
+                match ui::show_conflict_dialog(&cfg.hotkey_normal, &cfg.hotkey_prompt) {
+                    ConflictChoice::TakeOverStopOther => {
+                        coexistence::stop_groq_whisper_and_wait(&logs, 4000);
+                    }
+                    ConflictChoice::KeepOtherExitSelf => {
+                        unsafe { let _ = CloseHandle(mutex_handle); }
+                        return;
+                    }
+                    ConflictChoice::RunStandbyPaused => start_standby = true,
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Verify embedded SHA-256 manifest before decompressing models in memory.
+    let mut startup_error: Option<String> = None;
+    let engine = match embedded::verify_embedded_bundle() {
+        Ok(res) if res.all_valid => match embedded::decompress_all_in_memory() {
+            Ok(models) => {
+                let threads = cfg.asr.num_threads;
+                let en = StaticTinyAsrPack::load_from_memory(
+                    "en-ru-uk",
+                    &models.en_tzf,
+                    &models.silero_vad_onnx,
+                    Some(&models.tinypar_tpar),
+                    threads,
+                );
+                let hi = if cfg.asr.keep_both_packs_warm {
+                    StaticTinyAsrPack::load_from_memory(
+                        "hi-mr-ur",
+                        &models.hi_tzf,
+                        &models.silero_vad_onnx,
+                        Some(&models.tinypar_tpar),
+                        threads,
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+                let lid = StaticTinyLid::load_from_memory(
+                    &models.tinylid_bin,
+                    &models.silero_vad_onnx,
+                    threads,
+                );
+                match (en, lid) {
+                    (Ok(en_pack), Ok(lid)) => {
+                        logs.log_daemon("MODELS_WARM ok=true source=embedded_memory");
+                        Some(Arc::new(RuntimeEngine {
+                            en_pack,
+                            hi_pack: hi,
+                            lid,
+                        }))
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        startup_error = Some(e.clone());
+                        logs.log_daemon(&format!("MODEL_LOAD_ERR {e}"));
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("Embedded gunzip failed: {e}");
+                startup_error = Some(msg.clone());
+                logs.log_daemon(&msg);
+                None
+            }
+        },
+        Ok(res) => {
+            let msg = format!("Embedded bundle checksum mismatch: {}", res.summary());
+            startup_error = Some(msg.clone());
+            logs.log_daemon(&msg);
+            None
+        }
+        Err(e) => {
+            startup_error = Some(e.clone());
+            logs.log_daemon(&e);
+            None
+        }
+    };
+
+    let glossary = load_glossary(&data_dir);
+    let formatter = load_formatter(&data_dir);
+    let mut recorder = audio::WaveRecorder::new(cfg.audio.preroll_ms as usize);
+    if cfg.audio.always_warm_mic && !start_standby {
+        let _ = recorder.set_keep_warm(true);
+    }
+
+    let state = Arc::new(Mutex::new(AppState {
+        data_dir,
+        config: cfg,
+        glossary,
+        formatter,
+        logs,
+        telemetry: LocalTelemetryEngine::new(),
+        recorder,
+        engine,
+        paused: start_standby,
+        recording: false,
+        prompt_mode: false,
+        rec_start: None,
+        target_hwnd: HWND::default(),
+        last_error: startup_error,
+        was_other_daemon_running: other_running,
+        live_session: None,
+        live_focus_lost: false,
+    }));
+
+    let running = Arc::new(AtomicBool::new(true));
+    ui::run_tray_loop(state.clone(), running.clone());
+
+    // Clean shutdown
+    if let Ok(mut st) = state.lock() {
+        st.recorder.stop_all();
+        st.logs.log_daemon("SHUTDOWN clean");
+        st.logs.purge_transient_logs();
+    }
+    unsafe {
+        let _ = CloseHandle(mutex_handle);
+    }
+}
+
+pub fn handle_stop_and_transcribe(state: Arc<Mutex<AppState>>, hud: &ui::HudController) {
+    let (pcm, prompt_mode, cfg, glossary, formatter, engine, target_hwnd, data_dir, normal_vk, prompt_vk) = {
+        let Ok(mut st) = state.lock() else { return };
+        if !st.recording {
+            return;
+        }
+        st.recording = false;
+        let pm = st.prompt_mode;
+        st.prompt_mode = false;
+        let pcm = st.recorder.stop_recording(st.config.audio.save_last_wav, &st.data_dir);
+        if let Some(mut sess) = st.live_session.take() {
+            let _ = sess.finish();
+        }
+        let n_vk = HotkeySpec::parse(&st.config.hotkey_normal).vk_code;
+        let p_vk = HotkeySpec::parse(&st.config.hotkey_prompt).vk_code;
+        (
+            pcm,
+            pm,
+            st.config.clone(),
+            st.glossary.clone(),
+            st.formatter.clone_or_default(&st.data_dir),
+            st.engine.clone(),
+            st.target_hwnd,
+            st.data_dir.clone(),
+            n_vk,
+            p_vk,
+        )
+    };
+
+    hud.hide_caption();
+    hud.show_status("Transcribing locally (TinyASR)...", ui::COLOR_SKY, -1.0);
+
+    let Some(eng) = engine else {
+        hud.show_status("Engine not loaded (see tray)", ui::COLOR_RED, -1.0);
+        return;
+    };
+
+    let hi_ref = eng.hi_pack.as_ref().unwrap_or(&eng.en_pack);
+    let router = LanguageRouter::new(&eng.en_pack, hi_ref, Some(&eng.lid), &glossary);
+    let opt = LanguageRouterOptions {
+        language_mode: cfg.language_mode.clone(),
+        hindi_script: cfg.hindi_script.clone(),
+        beam_size: cfg.asr.beam_size,
+        pad_ms: cfg.asr.pad_ms as usize,
+        context_bias_score: cfg.asr.context_bias_score,
+        vad_clause_pause_ms: cfg.asr.vad_clause_pause_ms as usize,
+        vad_min_clause_ms: cfg.asr.vad_min_clause_ms as usize,
+        lid_hi_threshold: cfg.asr.lid_hi_threshold,
+        lid_switch_hysteresis: cfg.asr.lid_switch_hysteresis,
+        silence_hallucination_filter: cfg.asr.silence_hallucination_filter,
+    };
+
+    let outcome = router.transcribe(&pcm, &opt);
+    if outcome.text.is_empty() {
+        hud.show_status("No speech detected", ui::COLOR_AMBER, -1.0);
+        return;
+    }
+
+    let mut final_text = outcome.text.clone();
+    let mut hud_label = "Pasted locally".to_string();
+    let mut hud_color = ui::COLOR_EMERALD;
+
+    if prompt_mode && cfg.prompt_template.enabled {
+        let formatted = formatter.format(&outcome.text);
+        final_text = formatted.final_prompt;
+        hud_label = format!("Template [{}]", formatted.detected_target);
+        hud_color = ui::COLOR_PURPLE;
+    }
+
+    let verbatim_winv = if prompt_mode && cfg.prompt_template.save_raw_to_winv {
+        Some(outcome.text.as_str())
+    } else {
+        None
+    };
+
+    let guard_notice = delivery::deliver_text(
+        &final_text,
+        cfg.delivery.use_ghost_paste,
+        prompt_mode,
+        verbatim_winv,
+        target_hwnd,
+        normal_vk,
+        prompt_vk,
+    );
+
+    if let Ok(st) = state.lock() {
+        st.telemetry
+            .record(outcome.inference_ms, outcome.audio_sec, &final_text);
+        // Privacy invariant: NEVER log spoken text to daemon.log or perf.log.
+        st.logs.log_perf(&format!(
+            "audio={:.2}s infer={}ms rtf={:.2}x lang={} clauses={} chars={}",
+            outcome.audio_sec,
+            outcome.inference_ms,
+            outcome.real_time_factor(),
+            outcome.language_summary,
+            outcome.clause_count,
+            final_text.len()
+        ));
+    }
+
+    if let Some(notice) = guard_notice {
+        hud_label = notice;
+        hud_color = ui::COLOR_AMBER;
+    }
+    hud.show_status(&format!("{hud_label} ({} ms)", outcome.inference_ms), hud_color, -1.0);
+    let _ = (data_dir, Duration::from_millis(1));
+}
+
+trait FormatterCloneHelper {
+    fn clone_or_default(&self, data_dir: &Path) -> OfflinePromptFormatter;
+}
+
+impl FormatterCloneHelper for OfflinePromptFormatter {
+    fn clone_or_default(&self, data_dir: &Path) -> OfflinePromptFormatter {
+        load_formatter(data_dir)
+    }
+}
+
+#[allow(dead_code)]
+pub fn format_live_segment(text: &str, glossary: &GlossaryEngine, hindi_script: &str) -> String {
+    let cleaned = glossary.apply_post_corrections(text);
+    if hindi_script.eq_ignore_ascii_case("latin")
+        && HiScriptTransliterator::contains_devanagari(&cleaned)
+    {
+        HiScriptTransliterator::to_latin(&cleaned).trim().to_string()
+    } else {
+        cleaned.trim().to_string()
+    }
+}
+
+#[allow(dead_code)]
+pub fn save_config_local(cfg: &mut AppConfig, data_dir: &Path) {
+    let _ = fs::create_dir_all(data_dir);
+    let _ = cfg.save(&data_dir.join("config.local.json"));
+}

@@ -14,3 +14,7 @@ LocalWhisper includes or relies on the following open-source software and models
 ## 2. Silero VAD (`silero_vad.onnx.gz`)
 - **License:** MIT License
 - **Source:** Bundled with `TelegramMessenger/TinyASR` / Silero Team.
+
+## 3. Rust Single-Binary Build Crates (`rust/`)
+- **TinyASR (Static Link):** `dkaraush/tinyasr` pinned at commit `c2e03f26442ab2e4b9e14c3919a85eede2f86d84` (`Apache-2.0`), linked statically into `LocalWhisper.exe` (no external `tinyasr.dll`).
+- **Core Rust Dependencies:** `windows` (MIT / Apache-2.0), `flate2` (MIT / Apache-2.0), `serde` / `serde_json` (MIT / Apache-2.0), `sha2` (MIT / Apache-2.0), `chrono` (MIT / Apache-2.0), `winres` (MIT). Zero networking or telemetry crates are included.
