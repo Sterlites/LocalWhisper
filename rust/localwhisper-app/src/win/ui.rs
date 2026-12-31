@@ -13,29 +13,28 @@ use localwhisper_core::hotkey::HotkeySpec;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint,
-    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_LEFT, DT_SINGLELINE,
-    DT_VCENTER, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    BeginPaint, CreateBitmap, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse,
+    EndPaint, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_LEFT,
+    DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    KillTimer, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
-    GetClientRect, IDI_APPLICATION, IDNO, IDYES, MA_NOACTIVATE, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MB_YESNOCANCEL,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SW_HIDE,
-    SW_SHOWNORMAL, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW,
+    GetSystemMetrics, KillTimer, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage,
+    CW_USEDEFAULT, HICON, ICONINFO, IDI_APPLICATION, IDNO, IDYES, MA_NOACTIVATE,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNOCANCEL, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const COLOR_EMERALD: u32 = 0x0081B910; // RGB(16, 185, 129) in BGR
@@ -113,6 +112,9 @@ struct HudVisualState {
     accent_bgr: u32,
     meter: f32,
     caption: String,
+    lang_badge: &'static str,
+    script_badge: &'static str,
+    last_infer_ms: u64,
 }
 
 static HUD_VISUAL: Mutex<Option<HudVisualState>> = Mutex::new(None);
@@ -120,7 +122,116 @@ static TRAY_STATE: Mutex<Option<Arc<Mutex<AppState>>>> = Mutex::new(None);
 static TRAY_HWND_GLOBAL: Mutex<isize> = Mutex::new(0);
 static HUD_HWND_GLOBAL: Mutex<isize> = Mutex::new(0);
 static CAP_HWND_GLOBAL: Mutex<isize> = Mutex::new(0);
+static TRAY_ICON_GLOBAL: Mutex<isize> = Mutex::new(0);
 static HUD_PINNED: AtomicBool = AtomicBool::new(false);
+
+fn lang_badge_label(mode: &str) -> &'static str {
+    match mode {
+        "en" => "EN",
+        "hi" => "HI",
+        "auto_utterance" => "AUTO",
+        _ => "HINGLISH",
+    }
+}
+
+fn script_badge_label(script: &str) -> &'static str {
+    if script.eq_ignore_ascii_case("devanagari") {
+        "DEVA"
+    } else {
+        "LAT"
+    }
+}
+
+/// Programmatically builds a crisp 32x32 ARGB circular microphone/waveform badge HICON
+/// so the Windows system tray never falls back to the generic IDI_APPLICATION white box.
+fn create_tray_badge_icon(accent_bgr: u32) -> HICON {
+    const W: i32 = 32;
+    const H: i32 = 32;
+    let ar = (accent_bgr & 0xFF) as u32;
+    let ag = ((accent_bgr >> 8) & 0xFF) as u32;
+    let ab = ((accent_bgr >> 16) & 0xFF) as u32;
+
+    let mut pixels = vec![0u32; (W * H) as usize];
+    let cx = 15.5f32;
+    let cy = 15.5f32;
+
+    for y in 0..H {
+        for x in 0..W {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let px = if dist <= 14.8 {
+                if dist >= 11.4 {
+                    // Outer accent ring
+                    (0xFFu32 << 24) | (ar << 16) | (ag << 8) | ab
+                } else {
+                    // Dark slate interior (#14161C)
+                    (0xFFu32 << 24) | (0x14u32 << 16) | (0x16u32 << 8) | 0x1Cu32
+                }
+            } else {
+                0x00000000
+            };
+            pixels[(y * W + x) as usize] = px;
+        }
+    }
+
+    // Crisp 3-bar white waveform glyph centered in the badge
+    let bars = [(9..=11, 13..=19), (14..=17, 9..=23), (20..=22, 13..=19)];
+    let white = (0xFFu32 << 24) | (0xFAu32 << 16) | (0xF5u32 << 8) | 0xF2u32;
+    for (xr, yr) in bars {
+        for y in yr {
+            for x in xr.clone() {
+                pixels[(y * W + x) as usize] = white;
+            }
+        }
+    }
+
+    let mask = vec![0u8; (W * H / 8) as usize];
+    unsafe {
+        let hbm_color = CreateBitmap(W, H, 1, 32, Some(pixels.as_ptr() as *const _));
+        let hbm_mask = CreateBitmap(W, H, 1, 1, Some(mask.as_ptr() as *const _));
+        let info = ICONINFO {
+            fIcon: BOOL(1),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let icon = CreateIconIndirect(&info)
+            .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
+        let _ = DeleteObject(hbm_color);
+        let _ = DeleteObject(hbm_mask);
+        icon
+    }
+}
+
+fn update_tray_icon(tray_hwnd: HWND, accent_bgr: u32, tip_suffix: &str) {
+    let new_icon = create_tray_badge_icon(accent_bgr);
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: tray_hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_TIP,
+        hIcon: new_icon,
+        ..Default::default()
+    };
+    let tip = format!("LocalWhisper v{} — {}", embedded::APP_VERSION, tip_suffix);
+    for (i, ch) in tip.encode_utf16().take(127).enumerate() {
+        nid.szTip[i] = ch;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+    if let Ok(mut g) = TRAY_ICON_GLOBAL.lock() {
+        let old = *g;
+        *g = new_icon.0 as isize;
+        if old != 0 {
+            unsafe {
+                let _ = DestroyIcon(HICON(old as *mut _));
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct HudController {
@@ -132,14 +243,47 @@ unsafe impl Send for HudController {}
 unsafe impl Sync for HudController {}
 
 impl HudController {
+    pub fn sync_badges(&self, language_mode: &str, hindi_script: &str, last_infer_ms: u64) {
+        if let Ok(mut guard) = HUD_VISUAL.lock() {
+            let lang_badge = lang_badge_label(language_mode);
+            let script_badge = script_badge_label(hindi_script);
+            if let Some(ref mut g) = *guard {
+                g.lang_badge = lang_badge;
+                g.script_badge = script_badge;
+                if last_infer_ms > 0 {
+                    g.last_infer_ms = last_infer_ms;
+                }
+            } else {
+                *guard = Some(HudVisualState {
+                    text: "LocalWhisper Ready  (Win+D)".into(),
+                    accent_bgr: COLOR_EMERALD,
+                    meter: -1.0,
+                    caption: String::new(),
+                    lang_badge,
+                    script_badge,
+                    last_infer_ms,
+                });
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(self.hud_hwnd, None, true);
+        }
+    }
+
     pub fn show_status(&self, text: &str, accent_bgr: u32, meter: f32) {
         if let Ok(mut guard) = HUD_VISUAL.lock() {
-            let cap = guard.as_ref().map(|g| g.caption.clone()).unwrap_or_default();
+            let (cap, lang_badge, script_badge, last_infer_ms) = guard
+                .as_ref()
+                .map(|g| (g.caption.clone(), g.lang_badge, g.script_badge, g.last_infer_ms))
+                .unwrap_or_else(|| (String::new(), "HINGLISH", "LAT", 0));
             *guard = Some(HudVisualState {
                 text: text.to_string(),
                 accent_bgr,
                 meter,
                 caption: cap,
+                lang_badge,
+                script_badge,
+                last_infer_ms,
             });
         }
         unsafe {
@@ -242,7 +386,7 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
     .unwrap_or_default();
 
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let pill_w = 600;
+    let pill_w = 660;
     let pill_h = 44;
     let hud_hwnd = unsafe {
         CreateWindowExW(
@@ -262,7 +406,7 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
     }
     .unwrap_or_default();
 
-    let cap_w = 600;
+    let cap_w = 660;
     let cap_h = 56;
     let cap_hwnd = unsafe {
         CreateWindowExW(
@@ -292,17 +436,39 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
         *g = cap_hwnd.0 as isize;
     }
 
-    // Add system tray icon
+    let (normal_spec, prompt_spec, poll_ms, start_paused, init_lang, init_script) = {
+        let st = state.lock().unwrap();
+        (
+            HotkeySpec::parse(&st.config.hotkey_normal),
+            HotkeySpec::parse(&st.config.hotkey_prompt),
+            st.config.coexistence.poll_interval_ms as u32,
+            st.paused,
+            st.config.language_mode.clone(),
+            st.config.hindi_script.clone(),
+        )
+    };
+    HudController { hud_hwnd, cap_hwnd }.sync_badges(&init_lang, &init_script, 0);
+
+    // Add system tray icon with custom 32x32 ARGB badge
+    let init_color = if start_paused { COLOR_AMBER } else { COLOR_EMERALD };
+    let init_icon = create_tray_badge_icon(init_color);
+    if let Ok(mut g) = TRAY_ICON_GLOBAL.lock() {
+        *g = init_icon.0 as isize;
+    }
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: tray_hwnd,
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY_ICON,
-        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        hIcon: init_icon,
         ..Default::default()
     };
-    let tip = format!("LocalWhisper v{} (100% Offline)", embedded::APP_VERSION);
+    let tip = format!(
+        "LocalWhisper v{} — {}",
+        embedded::APP_VERSION,
+        if start_paused { "Paused" } else { "100% Offline Ready" }
+    );
     for (i, ch) in tip.encode_utf16().take(127).enumerate() {
         nid.szTip[i] = ch;
     }
@@ -310,17 +476,17 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
     }
 
-    let (normal_spec, prompt_spec, poll_ms, start_paused) = {
-        let st = state.lock().unwrap();
-        (
-            HotkeySpec::parse(&st.config.hotkey_normal),
-            HotkeySpec::parse(&st.config.hotkey_prompt),
-            st.config.coexistence.poll_interval_ms as u32,
-            st.paused,
-        )
-    };
     GlobalHotkeyHook::set_paused(start_paused);
     let _hook = GlobalHotkeyHook::install(tray_hwnd, normal_spec, prompt_spec);
+    if let Ok(st) = state.lock() {
+        st.logs.log_daemon(&format!(
+            "HOTKEY_HOOK ok={} paused={} normal={} prompt={}",
+            _hook.is_some(),
+            start_paused,
+            st.config.hotkey_normal,
+            st.config.hotkey_prompt
+        ));
+    }
 
     unsafe {
         SetTimer(tray_hwnd, TIMER_COEXIST, poll_ms.max(1000), None);
@@ -343,6 +509,12 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
         let _ = KillTimer(tray_hwnd, TIMER_COEXIST);
         let _ = KillTimer(tray_hwnd, TIMER_HIDE_HUD);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        if let Ok(mut g) = TRAY_ICON_GLOBAL.lock() {
+            if *g != 0 {
+                let _ = DestroyIcon(HICON(*g as *mut _));
+                *g = 0;
+            }
+        }
         let _ = DestroyWindow(cap_hwnd);
         let _ = DestroyWindow(hud_hwnd);
         let _ = DestroyWindow(tray_hwnd);
@@ -459,13 +631,13 @@ fn show_tray_context_menu(hwnd: HWND) {
             let _ = AppendMenuW(audio_sub, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(audio_sub, flag(st.config.prompt_template.enabled), CMD_TOGGLE_PROMPT_TMPL, PCWSTR(wide_z("Offline Prompt Templates").as_ptr()));
             let _ = AppendMenuW(audio_sub, flag(st.config.prompt_template.save_raw_to_winv), CMD_TOGGLE_SAVE_WINV, PCWSTR(wide_z("Save Verbatim to Win+V History").as_ptr()));
-            let _ = AppendMenuW(menu, MF_POPUP, audio_sub.0 as usize, PCWSTR(wide_z("Audio & Output").as_ptr()));
+            let _ = AppendMenuW(menu, MF_POPUP, audio_sub.0 as usize, PCWSTR(wide_z("Audio && Output").as_ptr()));
         }
 
         // Settings & Tuning submenu
         if let Ok(set_sub) = CreatePopupMenu() {
-            let _ = AppendMenuW(set_sub, flag(st.config.asr.keep_both_packs_warm), CMD_TOGGLE_WARM_BOTH, PCWSTR(wide_z("Keep Both EN & HI Packs Warm").as_ptr()));
-            let _ = AppendMenuW(set_sub, flag(st.config.asr.silence_hallucination_filter), CMD_TOGGLE_HALLUC, PCWSTR(wide_z("Filter Silence & Hallucinations").as_ptr()));
+            let _ = AppendMenuW(set_sub, flag(st.config.asr.keep_both_packs_warm), CMD_TOGGLE_WARM_BOTH, PCWSTR(wide_z("Keep Both EN && HI Packs Warm").as_ptr()));
+            let _ = AppendMenuW(set_sub, flag(st.config.asr.silence_hallucination_filter), CMD_TOGGLE_HALLUC, PCWSTR(wide_z("Filter Silence && Hallucinations").as_ptr()));
             if let Ok(beam_sub) = CreatePopupMenu() {
                 for b in 1..=4usize {
                     let lbl = format!("Beam {b}{}", if b == 2 { " (Default)" } else { "" });
@@ -491,7 +663,7 @@ fn show_tray_context_menu(hwnd: HWND) {
             let _ = AppendMenuW(set_sub, MF_STRING, CMD_OPEN_CONFIG, PCWSTR(wide_z("Edit config.local.json...").as_ptr()));
             let _ = AppendMenuW(set_sub, MF_STRING, CMD_OPEN_GLOSSARY, PCWSTR(wide_z("Edit glossary.txt...").as_ptr()));
             let _ = AppendMenuW(set_sub, MF_STRING, CMD_OPEN_TEMPLATES, PCWSTR(wide_z("Edit offline_templates.md...").as_ptr()));
-            let _ = AppendMenuW(set_sub, MF_STRING, CMD_RELOAD_CONFIG, PCWSTR(wide_z("Reload Config & Glossary").as_ptr()));
+            let _ = AppendMenuW(set_sub, MF_STRING, CMD_RELOAD_CONFIG, PCWSTR(wide_z("Reload Config && Glossary").as_ptr()));
             let _ = AppendMenuW(menu, MF_POPUP, set_sub.0 as usize, PCWSTR(wide_z("Settings").as_ptr()));
         }
 
@@ -517,7 +689,7 @@ fn show_tray_context_menu(hwnd: HWND) {
         }
 
         // Offline Stats & Privacy
-        let _ = AppendMenuW(menu, MF_STRING, CMD_STATS, PCWSTR(wide_z("Offline Stats & Privacy...").as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_STATS, PCWSTR(wide_z("Offline Stats && Privacy...").as_ptr()));
 
         // Diagnostics submenu
         if let Ok(diag_sub) = CreatePopupMenu() {
@@ -540,6 +712,9 @@ fn show_tray_context_menu(hwnd: HWND) {
         }
     }; // <--- MutexGuard dropped here before modal TrackPopupMenu!
 
+    if let Ok(st) = state.lock() {
+        st.logs.log_daemon("TRAY_MENU_OPEN");
+    }
     unsafe {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -547,6 +722,9 @@ fn show_tray_context_menu(hwnd: HWND) {
         let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
+    }
+    if let Ok(st) = state.lock() {
+        st.logs.log_daemon("TRAY_MENU_CLOSE");
     }
 }
 
@@ -562,6 +740,7 @@ fn trigger_dictation_toggle(hwnd: HWND, prompt_mode: bool) {
             GlobalHotkeyHook::set_recording(true);
             let col = if prompt_mode { COLOR_PURPLE } else { COLOR_RED };
             let lbl = if prompt_mode { "TEMPLATE REC  00:00" } else { "REC  00:00" };
+            update_tray_icon(hwnd, col, if prompt_mode { "Recording Template..." } else { "Recording..." });
             hud.show_status(lbl, col, 0.1);
             unsafe { SetTimer(hwnd, TIMER_REC_HUD, 60, None); }
         } else {
@@ -601,6 +780,17 @@ unsafe extern "system" fn tray_wnd_proc(
             return LRESULT(0);
         }
         WM_LW_HIDE_HUD_LATER => {
+            let paused = TRAY_STATE
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .and_then(|s| s.lock().ok().map(|st| st.paused))
+                .unwrap_or(false);
+            update_tray_icon(
+                hwnd,
+                if paused { COLOR_AMBER } else { COLOR_EMERALD },
+                if paused { "Paused" } else { "100% Offline Ready" },
+            );
             unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 2400, None); }
             return LRESULT(0);
         }
@@ -610,19 +800,34 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_LW_HOTKEY_CANCEL => {
             if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
-                let worker = if let Ok(mut st) = state.lock() {
+                let (rec_opt, worker, paused) = if let Ok(mut st) = state.lock() {
                     st.recording = false;
-                    st.recorder.cancel_recording();
-                    st.live_worker.take()
+                    st.logs.log_daemon("REC_CANCEL");
+                    (Some(st.recorder.clone()), st.live_worker.take(), st.paused)
                 } else {
-                    None
+                    (None, None, false)
                 };
+                if let Some(rec) = rec_opt {
+                    if let Ok(mut r) = rec.lock() {
+                        r.cancel_recording();
+                    }
+                }
                 if let Some(h) = worker {
                     let _ = h.join();
                 }
                 GlobalHotkeyHook::set_recording(false);
                 unsafe { let _ = KillTimer(hwnd, TIMER_REC_HUD); }
-                current_hud().hide_all();
+                update_tray_icon(
+                    hwnd,
+                    if paused { COLOR_AMBER } else { COLOR_EMERALD },
+                    if paused { "Paused" } else { "100% Offline Ready" },
+                );
+                if HUD_PINNED.load(Ordering::Relaxed) {
+                    current_hud().hide_caption();
+                    current_hud().show_status("LocalWhisper Ready  (Win+D)", COLOR_EMERALD, -1.0);
+                } else {
+                    current_hud().hide_all();
+                }
             }
             return LRESULT(0);
         }
@@ -630,19 +835,25 @@ unsafe extern "system" fn tray_wnd_proc(
             let tid = wparam.0;
             if tid == TIMER_REC_HUD {
                 if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
-                    if let Ok(st) = state.lock() {
+                    let snap = state.try_lock().ok().and_then(|st| {
                         if st.recording {
                             let secs = st.rec_start.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                             let prefix = if st.prompt_mode { "TEMPLATE REC" } else { "REC" };
                             let col = if st.prompt_mode { COLOR_PURPLE } else { COLOR_RED };
                             let txt = format!(
-                                "{prefix}  {:02}:{:02}   ({} stop | Esc cancel)",
+                                "{prefix}  {:02}:{:02}  ({} stop | Esc cancel)",
                                 secs / 60,
                                 secs % 60,
                                 st.config.hotkey_normal
                             );
-                            current_hud().show_status(&txt, col, st.recorder.audio_level());
+                            Some((txt, col, st.recorder.clone()))
+                        } else {
+                            None
                         }
+                    });
+                    if let Some((txt, col, rec)) = snap {
+                        let level = rec.try_lock().map(|r| r.audio_level()).unwrap_or(0.0);
+                        current_hud().show_status(&txt, col, level);
                     }
                 }
             } else if tid == TIMER_HIDE_HUD {
@@ -655,7 +866,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
             } else if tid == TIMER_COEXIST {
                 if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
-                    if let Ok(mut st) = state.lock() {
+                    let auto_paused = if let Ok(mut st) = state.try_lock() {
                         let other = st.config.coexistence.detect_groq_whisper
                             && coexistence::is_groq_whisper_mutex_present();
                         let action = ConflictStateMachine::evaluate(&ConflictEvaluationInput {
@@ -673,7 +884,15 @@ unsafe extern "system" fn tray_wnd_proc(
                             st.paused = true;
                             GlobalHotkeyHook::set_paused(true);
                             st.logs.log_daemon("COEXISTENCE_AUTO_PAUSED");
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if auto_paused {
+                        update_tray_icon(hwnd, COLOR_AMBER, "Paused (GroqWhisper active)");
                     }
                 }
             }
@@ -686,7 +905,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     CMD_DICTATE_NORMAL => trigger_dictation_toggle(hwnd, false),
                     CMD_DICTATE_PROMPT => trigger_dictation_toggle(hwnd, true),
                     CMD_LANG_HINGLISH | CMD_LANG_EN | CMD_LANG_HI | CMD_LANG_AUTO => {
-                        if let Ok(mut st) = state.lock() {
+                        let badges = if let Ok(mut st) = state.lock() {
                             st.config.language_mode = match cmd {
                                 CMD_LANG_EN => "en",
                                 CMD_LANG_HI => "hi",
@@ -696,14 +915,28 @@ unsafe extern "system" fn tray_wnd_proc(
                             .into();
                             let dir = st.data_dir.clone();
                             save_config_local(&mut st.config, &dir);
+                            st.logs.log_daemon(&format!("MODE_CHANGE source=tray lang_mode={}", st.config.language_mode));
+                            Some((st.config.language_mode.clone(), st.config.hindi_script.clone()))
+                        } else {
+                            None
+                        };
+                        if let Some((lang, script)) = badges {
+                            current_hud().sync_badges(&lang, &script, 0);
                         }
                     }
                     CMD_SCRIPT_DEV | CMD_SCRIPT_LATIN => {
-                        if let Ok(mut st) = state.lock() {
+                        let badges = if let Ok(mut st) = state.lock() {
                             st.config.hindi_script =
                                 if cmd == CMD_SCRIPT_LATIN { "latin" } else { "devanagari" }.into();
                             let dir = st.data_dir.clone();
                             save_config_local(&mut st.config, &dir);
+                            st.logs.log_daemon(&format!("SCRIPT_CHANGE source=tray hindi_script={}", st.config.hindi_script));
+                            Some((st.config.language_mode.clone(), st.config.hindi_script.clone()))
+                        } else {
+                            None
+                        };
+                        if let Some((lang, script)) = badges {
+                            current_hud().sync_badges(&lang, &script, 0);
                         }
                     }
                     CMD_LIVE_OFF | CMD_LIVE_PREVIEW | CMD_LIVE_COMMIT => {
@@ -745,12 +978,20 @@ unsafe extern "system" fn tray_wnd_proc(
                         }
                     }
                     CMD_TOGGLE_WARM_MIC => {
-                        if let Ok(mut st) = state.lock() {
+                        let rec_task = if let Ok(mut st) = state.lock() {
                             st.config.audio.always_warm_mic = !st.config.audio.always_warm_mic;
                             let warm = st.config.audio.always_warm_mic && !st.paused;
-                            let _ = st.recorder.set_keep_warm(warm);
                             let dir = st.data_dir.clone();
                             save_config_local(&mut st.config, &dir);
+                            st.logs.log_daemon(&format!("MIC_WARM_TOGGLE enabled={warm}"));
+                            Some((st.recorder.clone(), warm))
+                        } else {
+                            None
+                        };
+                        if let Some((rec, warm)) = rec_task {
+                            if let Ok(mut r) = rec.lock() {
+                                let _ = r.set_keep_warm(warm);
+                            }
                         }
                     }
                     CMD_TOGGLE_GHOST_PASTE => {
@@ -823,44 +1064,60 @@ unsafe extern "system" fn tray_wnd_proc(
                         }
                     }
                     CMD_OPEN_CONFIG => {
-                        if let Ok(mut st) = state.lock() {
+                        let path_opt = state.lock().ok().map(|mut st| {
                             let dir = st.data_dir.clone();
                             let cfg_path = dir.join("config.local.json");
                             if !cfg_path.exists() {
                                 save_config_local(&mut st.config, &dir);
                             }
+                            cfg_path
+                        });
+                        if let Some(cfg_path) = path_opt {
                             shell_open(&cfg_path);
                         }
                     }
                     CMD_OPEN_GLOSSARY => {
-                        if let Ok(st) = state.lock() {
+                        let path_opt = state.lock().ok().map(|st| {
                             let gpath = st.data_dir.join("glossary.txt");
                             if !gpath.exists() {
                                 let _ = std::fs::write(&gpath, embedded::DEFAULT_GLOSSARY_TXT);
                             }
+                            gpath
+                        });
+                        if let Some(gpath) = path_opt {
                             shell_open(&gpath);
                         }
                     }
                     CMD_OPEN_TEMPLATES => {
-                        if let Ok(st) = state.lock() {
+                        let path_opt = state.lock().ok().map(|st| {
                             let pdir = st.data_dir.join("prompts");
                             let _ = std::fs::create_dir_all(&pdir);
                             let tpath = pdir.join("offline_templates.md");
                             if !tpath.exists() {
                                 let _ = std::fs::write(&tpath, embedded::DEFAULT_OFFLINE_TEMPLATES_MD);
                             }
+                            tpath
+                        });
+                        if let Some(tpath) = path_opt {
                             shell_open(&tpath);
                         }
                     }
                     CMD_RELOAD_CONFIG => {
-                        if let Ok(mut st) = state.lock() {
+                        let badges = if let Ok(mut st) = state.lock() {
                             let dir = st.data_dir.clone();
                             st.config = crate::win::load_config(&dir);
                             st.glossary = load_glossary(&dir);
                             st.formatter = load_formatter(&dir);
-                            current_hud().show_status("Config & glossary reloaded", COLOR_EMERALD, -1.0);
-                            unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 1600, None); }
+                            st.logs.log_daemon("CONFIG_RELOADED");
+                            Some((st.config.language_mode.clone(), st.config.hindi_script.clone()))
+                        } else {
+                            None
+                        };
+                        if let Some((lang, script)) = badges {
+                            current_hud().sync_badges(&lang, &script, 0);
                         }
+                        current_hud().show_status("Config & glossary reloaded", COLOR_EMERALD, -1.0);
+                        unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 1600, None); }
                     }
                     CMD_COEXIST_TAKEOVER => {
                         if let Ok(mut st) = state.lock() {
@@ -1008,17 +1265,21 @@ All Valid: {}
                         }
                     }
                     CMD_DIAG_OPEN_LOG => {
-                        if let Ok(st) = state.lock() {
+                        let path_opt = state.lock().ok().map(|st| {
                             let lp = st.data_dir.join("daemon.log");
                             if !lp.exists() {
                                 let _ = std::fs::write(&lp, "");
                             }
+                            lp
+                        });
+                        if let Some(lp) = path_opt {
                             shell_open(&lp);
                         }
                     }
                     CMD_DIAG_OPEN_DIR => {
-                        if let Ok(st) = state.lock() {
-                            shell_open(&st.data_dir);
+                        let path_opt = state.lock().ok().map(|st| st.data_dir.clone());
+                        if let Some(dir) = path_opt {
+                            shell_open(&dir);
                         }
                     }
                     CMD_DIAG_CLEAR_LOGS => {
@@ -1041,11 +1302,24 @@ All Valid: {}
                         }
                     }
                     CMD_PAUSE => {
-                        if let Ok(mut st) = state.lock() {
+                        let rec_task = if let Ok(mut st) = state.lock() {
                             st.paused = !st.paused;
                             GlobalHotkeyHook::set_paused(st.paused);
                             let warm = st.config.audio.always_warm_mic && !st.paused;
-                            let _ = st.recorder.set_keep_warm(warm);
+                            st.logs.log_daemon(&format!("PAUSE_TOGGLE paused={}", st.paused));
+                            Some((st.recorder.clone(), warm, st.paused))
+                        } else {
+                            None
+                        };
+                        if let Some((rec, warm, paused)) = rec_task {
+                            if let Ok(mut r) = rec.lock() {
+                                let _ = r.set_keep_warm(warm);
+                            }
+                            update_tray_icon(
+                                hwnd,
+                                if paused { COLOR_AMBER } else { COLOR_EMERALD },
+                                if paused { "Paused" } else { "100% Offline Ready" },
+                            );
                         }
                     }
                     CMD_EXIT => unsafe { PostQuitMessage(0) },
@@ -1063,38 +1337,18 @@ All Valid: {}
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn hud_button_rects(rc: RECT) -> (RECT, RECT, RECT) {
+fn hud_button_rects(rc: RECT) -> (RECT, RECT, RECT, RECT) {
     let top = rc.top + 8;
     let bottom = rc.bottom - 8;
     let menu_btn = RECT { left: rc.right - 56, top, right: rc.right - 10, bottom };
-    let script_btn = RECT { left: rc.right - 110, top, right: rc.right - 62, bottom };
-    let lang_btn = RECT { left: rc.right - 192, top, right: rc.right - 116, bottom };
-    (lang_btn, script_btn, menu_btn)
+    let script_btn = RECT { left: rc.right - 108, top, right: rc.right - 62, bottom };
+    let lang_btn = RECT { left: rc.right - 188, top, right: rc.right - 114, bottom };
+    let stats_btn = RECT { left: rc.right - 274, top, right: rc.right - 194, bottom };
+    (stats_btn, lang_btn, script_btn, menu_btn)
 }
 
 fn pt_in_rect(x: i32, y: i32, r: RECT) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
-}
-
-fn current_hud_badges() -> (&'static str, &'static str) {
-    let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) else {
-        return ("Hinglish", "Lat");
-    };
-    let Ok(st) = state.lock() else {
-        return ("Hinglish", "Lat");
-    };
-    let lang = match st.config.language_mode.as_str() {
-        "en" => "EN",
-        "hi" => "HI",
-        "auto_utterance" => "Auto",
-        _ => "Hinglish",
-    };
-    let script = if st.config.hindi_script == "devanagari" {
-        "Deva"
-    } else {
-        "Lat"
-    };
-    (lang, script)
 }
 
 unsafe extern "system" fn hud_wnd_proc(
@@ -1120,16 +1374,28 @@ unsafe extern "system" fn hud_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut rc = RECT::default();
             unsafe { let _ = GetClientRect(hwnd, &mut rc); }
-            let (lang_btn, script_btn, menu_btn) = hud_button_rects(rc);
+            let (stats_btn, lang_btn, script_btn, menu_btn) = hud_button_rects(rc);
 
             if pt_in_rect(x, y, menu_btn) {
                 let tray_raw = TRAY_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
                 if tray_raw != 0 {
                     show_tray_context_menu(HWND(tray_raw as *mut core::ffi::c_void));
                 }
+            } else if pt_in_rect(x, y, stats_btn) {
+                let tray_raw = TRAY_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
+                if tray_raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(tray_raw as *mut core::ffi::c_void),
+                            WM_COMMAND,
+                            WPARAM(CMD_STATS),
+                            LPARAM(0),
+                        );
+                    }
+                }
             } else if pt_in_rect(x, y, lang_btn) {
-                if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
-                    if let Ok(mut st) = state.lock() {
+                let badges = TRAY_STATE.lock().ok().and_then(|g| g.clone()).and_then(|state| {
+                    state.lock().ok().map(|mut st| {
                         st.config.language_mode = match st.config.language_mode.as_str() {
                             "hinglish_auto" => "en",
                             "en" => "hi",
@@ -1139,12 +1405,19 @@ unsafe extern "system" fn hud_wnd_proc(
                         .into();
                         let dir = st.data_dir.clone();
                         save_config_local(&mut st.config, &dir);
-                    }
+                        st.logs.log_daemon(&format!(
+                            "HUD_CLICK target=lang_mode next={}",
+                            st.config.language_mode
+                        ));
+                        (st.config.language_mode.clone(), st.config.hindi_script.clone())
+                    })
+                });
+                if let Some((lang, script)) = badges {
+                    current_hud().sync_badges(&lang, &script, 0);
                 }
-                unsafe { let _ = InvalidateRect(hwnd, None, true); }
             } else if pt_in_rect(x, y, script_btn) {
-                if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
-                    if let Ok(mut st) = state.lock() {
+                let badges = TRAY_STATE.lock().ok().and_then(|g| g.clone()).and_then(|state| {
+                    state.lock().ok().map(|mut st| {
                         st.config.hindi_script = if st.config.hindi_script == "devanagari" {
                             "latin"
                         } else {
@@ -1153,26 +1426,54 @@ unsafe extern "system" fn hud_wnd_proc(
                         .into();
                         let dir = st.data_dir.clone();
                         save_config_local(&mut st.config, &dir);
-                    }
+                        st.logs.log_daemon(&format!(
+                            "HUD_CLICK target=hindi_script next={}",
+                            st.config.hindi_script
+                        ));
+                        (st.config.language_mode.clone(), st.config.hindi_script.clone())
+                    })
+                });
+                if let Some((lang, script)) = badges {
+                    current_hud().sync_badges(&lang, &script, 0);
                 }
-                unsafe { let _ = InvalidateRect(hwnd, None, true); }
             }
             return LRESULT(0);
         }
         WM_PAINT => {
+            // WM_PAINT strictly reads HUD_VISUAL cache and NEVER acquires AppState lock
+            // so synchronous repaints can never deadlock with tray or audio threads.
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             let mut rc = RECT::default();
             unsafe { let _ = GetClientRect(hwnd, &mut rc); }
 
-            let (text, accent, meter, caption) = HUD_VISUAL
+            let (text, accent, meter, caption, lang_lbl, script_lbl, last_ms) = HUD_VISUAL
                 .lock()
                 .ok()
                 .and_then(|g| {
-                    g.as_ref()
-                        .map(|v| (v.text.clone(), v.accent_bgr, v.meter, v.caption.clone()))
+                    g.as_ref().map(|v| {
+                        (
+                            v.text.clone(),
+                            v.accent_bgr,
+                            v.meter,
+                            v.caption.clone(),
+                            v.lang_badge,
+                            v.script_badge,
+                            v.last_infer_ms,
+                        )
+                    })
                 })
-                .unwrap_or_else(|| ("LocalWhisper Ready".into(), COLOR_EMERALD, -1.0, String::new()));
+                .unwrap_or_else(|| {
+                    (
+                        "LocalWhisper Ready".into(),
+                        COLOR_EMERALD,
+                        -1.0,
+                        String::new(),
+                        "HINGLISH",
+                        "LAT",
+                        0,
+                    )
+                });
 
             unsafe {
                 let bg_brush = CreateSolidBrush(COLORREF(0x001C1614)); // RGB(20, 22, 28)
@@ -1202,7 +1503,7 @@ unsafe extern "system" fn hud_wnd_proc(
                     // 5-bar waveform meter placed left of the quick-control pills
                     if meter >= 0.0 {
                         let weights = [0.45f32, 0.85, 1.0, 0.75, 0.40];
-                        let mx = rc.right - 236;
+                        let mx = rc.right - 314;
                         for (i, w) in weights.iter().enumerate() {
                             let h = ((4.0 + meter * w * 14.0).round() as i32).max(4);
                             let x = mx + (i as i32) * 6;
@@ -1212,17 +1513,44 @@ unsafe extern "system" fn hud_wnd_proc(
 
                     // Status text
                     let mut trc = RECT {
-                        left: 32,
+                        left: 30,
                         top: rc.top,
-                        right: rc.right - 246,
+                        right: rc.right - 322,
                         bottom: rc.bottom,
                     };
                     let mut wide = wide_z(&text);
                     DrawTextW(hdc, &mut wide, &mut trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-                    // Clickable quick-control pill buttons on the right of the HUD
-                    let (lang_lbl, script_lbl) = current_hud_badges();
-                    let (mut lang_rc, mut script_rc, mut menu_rc) = hud_button_rects(rc);
+                    // 4 clickable non-activating quick-control pill buttons on the right of the HUD:
+                    // [OFFLINE / OFF·ms] [HINGLISH/EN/HI/AUTO] [LAT/DEVA] [Menu]
+                    let (mut stats_rc, mut lang_rc, mut script_rc, mut menu_rc) =
+                        hud_button_rects(rc);
+
+                    // Emerald-tinted Offline Stats pill (restores original C# HudPill stats badge)
+                    let stats_brush = CreateSolidBrush(COLORREF(0x00263616));
+                    let stats_pen = CreatePen(PS_SOLID, 1, COLORREF(COLOR_EMERALD));
+                    let _ = SelectObject(hdc, stats_brush);
+                    let _ = SelectObject(hdc, stats_pen);
+                    let _ = RoundRect(
+                        hdc,
+                        stats_rc.left,
+                        stats_rc.top,
+                        stats_rc.right,
+                        stats_rc.bottom,
+                        10,
+                        10,
+                    );
+                    let stats_lbl = if last_ms > 0 {
+                        format!("OFF · {last_ms}ms")
+                    } else {
+                        "OFFLINE".to_string()
+                    };
+                    let mut sw = wide_z(&stats_lbl);
+                    SetTextColor(hdc, COLORREF(0x0099D334)); // RGB(52, 211, 153) emerald text
+                    DrawTextW(hdc, &mut sw, &mut stats_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+                    // Language, Script, and Menu pills
+                    SetTextColor(hdc, COLORREF(0x00FAF5F2));
                     let btn_brush = CreateSolidBrush(COLORREF(0x002E2622));
                     let btn_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00584C46));
                     let _ = SelectObject(hdc, btn_brush);
@@ -1238,6 +1566,8 @@ unsafe extern "system" fn hud_wnd_proc(
                         DrawTextW(hdc, &mut bw, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     }
 
+                    let _ = DeleteObject(stats_pen);
+                    let _ = DeleteObject(stats_brush);
                     let _ = DeleteObject(btn_pen);
                     let _ = DeleteObject(btn_brush);
                     let _ = DeleteObject(dot_brush);
