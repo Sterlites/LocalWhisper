@@ -85,6 +85,9 @@ pub struct HudController {
     cap_hwnd: HWND,
 }
 
+unsafe impl Send for HudController {}
+unsafe impl Sync for HudController {}
+
 impl HudController {
     pub fn show_status(&self, text: &str, accent_bgr: u32, meter: f32) {
         if let Ok(mut guard) = HUD_VISUAL.lock() {

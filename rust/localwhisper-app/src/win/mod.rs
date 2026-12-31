@@ -20,7 +20,7 @@ use localwhisper_core::transliterator::HiScriptTransliterator;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -65,6 +65,8 @@ pub struct AppState {
     pub live_session: Option<StaticStreamingSession>,
     pub live_focus_lost: bool,
 }
+
+unsafe impl Send for AppState {}
 
 pub fn current_process_ram_mb() -> f64 {
     unsafe {
@@ -295,7 +297,9 @@ pub fn handle_stop_and_transcribe(state: Arc<Mutex<AppState>>, hud: &ui::HudCont
         st.recording = false;
         let pm = st.prompt_mode;
         st.prompt_mode = false;
-        let pcm = st.recorder.stop_recording(st.config.audio.save_last_wav, &st.data_dir);
+        let save_wav = st.config.audio.save_last_wav;
+        let data_dir_copy = st.data_dir.clone();
+        let pcm = st.recorder.stop_recording(save_wav, &data_dir_copy);
         if let Some(mut sess) = st.live_session.take() {
             let _ = sess.finish();
         }

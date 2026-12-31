@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Media::Audio::{
     waveInAddBuffer, waveInClose, waveInGetDevCapsW, waveInGetNumDevs, waveInOpen,
     waveInPrepareHeader, waveInReset, waveInStart, waveInStop, waveInUnprepareHeader,
-    CALLBACK_FUNCTION, HWAVEIN, WAVEFORMATEX, WAVEHDR, WAVEINCAPSW, WAVE_FORMAT_PCM,
-    WIM_DATA,
+    CALLBACK_FUNCTION, CALLBACK_NULL, HWAVEIN, WAVEFORMATEX, WAVEHDR, WAVEINCAPSW,
+    WAVE_FORMAT_PCM,
 };
+
+const WIM_DATA: u32 = 0x03C0;
 
 const VIRTUAL_BLOCKLIST: &[&str] = &[
     "voicemod", "virtual", "vb-audio", "cable ", "stereo mix",
@@ -39,8 +41,9 @@ pub fn select_best_hardware_mic() -> Option<(u32, String)> {
         if rc != 0 {
             continue;
         }
-        let end = caps.szPname.iter().position(|&c| c == 0).unwrap_or(caps.szPname.len());
-        let name = String::from_utf16_lossy(&caps.szPname[..end]).trim().to_string();
+        let pname = caps.szPname;
+        let end = pname.iter().position(|&c| c == 0).unwrap_or(pname.len());
+        let name = String::from_utf16_lossy(&pname[..end]).trim().to_string();
         let lower = name.to_ascii_lowercase();
         if lower.is_empty() || VIRTUAL_BLOCKLIST.iter().any(|b| lower.contains(b)) {
             continue;
@@ -85,7 +88,7 @@ fn format_16k_mono() -> WAVEFORMATEX {
 fn probe_open_16k_mono(dev_id: u32) -> bool {
     let fmt = format_16k_mono();
     let mut h = HWAVEIN::default();
-    let rc = unsafe { waveInOpen(Some(&mut h), dev_id, &fmt, None, None, 0) };
+    let rc = unsafe { waveInOpen(Some(&mut h), dev_id, &fmt, 0, 0, CALLBACK_NULL) };
     if rc == 0 && !h.is_invalid() {
         unsafe {
             let _ = waveInClose(h);
@@ -113,6 +116,8 @@ pub struct WaveRecorder {
     headers: Vec<Box<WAVEHDR>>,
     keep_warm: bool,
 }
+
+unsafe impl Send for WaveRecorder {}
 
 impl WaveRecorder {
     pub fn new(preroll_ms: usize) -> Self {
@@ -157,7 +162,8 @@ impl WaveRecorder {
         }
         if let Ok(mut s) = self.shared.lock() {
             s.recorded.clear();
-            s.recorded.extend(s.preroll.iter().copied());
+            let pre: Vec<f32> = s.preroll.iter().copied().collect();
+            s.recorded.extend(pre);
             s.recording = true;
         }
         Ok(())
@@ -212,9 +218,9 @@ impl WaveRecorder {
                 Some(&mut h),
                 dev_id,
                 &fmt,
-                Some(wave_in_proc as usize),
-                Some(ctx_ptr),
-                CALLBACK_FUNCTION.0,
+                wave_in_proc as usize,
+                ctx_ptr,
+                CALLBACK_FUNCTION,
             )
         };
         if rc != 0 {
