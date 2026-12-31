@@ -144,8 +144,10 @@ pub fn run() {
     let logs = PrivacyLogManager::new(&data_dir);
     logs.purge_transient_logs();
     logs.log_daemon(&format!(
-        "STARTUP version={} tinyasr_api=v{} data_dir={} lang_mode={} hindi_script={} live_mode={} live_lang={} beam={} threads={}",
+        "STARTUP version={} build={} sha={} tinyasr_api=v{} data_dir={} lang_mode={} hindi_script={} live_mode={} live_lang={} beam={} threads={}",
         embedded::APP_VERSION,
+        embedded::BUILD_NUMBER,
+        embedded::BUILD_SHA,
         crate::tinyasr_ffi::api_version(),
         data_dir.display(),
         cfg.language_mode,

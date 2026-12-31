@@ -310,7 +310,7 @@ fn update_tray_icon(tray_hwnd: HWND, accent_bgr: u32, tip_suffix: &str) {
         hIcon: new_icon,
         ..Default::default()
     };
-    let tip = format!("LocalWhisper v{} — {}", embedded::APP_VERSION, tip_suffix);
+    let tip = format!("LocalWhisper v{} (#{}) — {}", embedded::APP_VERSION, embedded::BUILD_NUMBER, tip_suffix);
     for (i, ch) in tip.encode_utf16().take(127).enumerate() {
         nid.szTip[i] = ch;
     }
@@ -582,8 +582,9 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
         ..Default::default()
     };
     let tip = format!(
-        "LocalWhisper v{} — {}",
+        "LocalWhisper v{} (#{}) — {}",
         embedded::APP_VERSION,
+        embedded::BUILD_NUMBER,
         if start_paused { "Paused" } else { "100% Offline Ready" }
     );
     for (i, ch) in tip.encode_utf16().take(127).enumerate() {
@@ -1136,7 +1137,7 @@ unsafe extern "system" fn tray_wnd_proc(
                                 current_process_ram_mb(),
                             );
                             let msg = format!(
-                                "LocalWhisper v{} (100% Offline)
+                                "LocalWhisper {} (100% Offline)
 
                                  External Network Egress: {} B sent
                                  Language Mode: {}
@@ -1146,7 +1147,7 @@ unsafe extern "system" fn tray_wnd_proc(
                                  Today Clips / Words: {} / {}
                                  Avg RTF: {:.2}x
                                  Data Dir: {}",
-                                embedded::APP_VERSION,
+                                embedded::version_build_label(),
                                 snap.bytes_sent_external,
                                 snap.language_mode,
                                 snap.active_packs,

@@ -3,6 +3,12 @@ use localwhisper_core::manifest::{gunzip_in_memory, ManifestVerificationResult, 
 use std::collections::HashMap;
 
 pub const APP_VERSION: &str = env!("LOCALWHISPER_VERSION");
+pub const BUILD_NUMBER: &str = env!("LOCALWHISPER_BUILD_NUMBER");
+pub const BUILD_SHA: &str = env!("LOCALWHISPER_BUILD_SHA");
+
+pub fn version_build_label() -> String {
+    format!("v{APP_VERSION} · Build #{BUILD_NUMBER} ({BUILD_SHA})")
+}
 
 pub const MANIFEST_JSON: &str = include_str!("../../../models/manifest.json");
 pub const DEFAULT_CONFIG_JSON: &str = include_str!("../../../config.json");

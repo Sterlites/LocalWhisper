@@ -565,11 +565,17 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                 let f_small = make_font(12, FW_NORMAL.0 as i32);
                 let old_font = SelectObject(mem_dc, f_title);
 
-                // Header title + version
+                // Header title + version & build number subtitle
                 SetTextColor(mem_dc, COLORREF(0x00FAF5F2));
-                let mut h_rc = RECT { left: 16, top: 10, right: 200, bottom: 38 };
-                let mut title_w = wide_z(&format!("LocalWhisper v{}", embedded::APP_VERSION));
+                let mut h_rc = RECT { left: 16, top: 6, right: 224, bottom: 26 };
+                let mut title_w = wide_z("LocalWhisper");
                 DrawTextW(mem_dc, &mut title_w, &mut h_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+                SelectObject(mem_dc, f_sec);
+                SetTextColor(mem_dc, COLORREF(0x00B8A594));
+                let mut sub_rc = RECT { left: 16, top: 26, right: 228, bottom: 42 };
+                let mut sub_w = wide_z(&embedded::version_build_label());
+                DrawTextW(mem_dc, &mut sub_w, &mut sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
                 // Right-aligned emerald "0 B External" glass pill
                 let badge_brush = CreateSolidBrush(COLORREF(0x00243514));
