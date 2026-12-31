@@ -62,8 +62,11 @@ pub struct AppState {
     pub target_hwnd: HWND,
     pub last_error: Option<String>,
     pub was_other_daemon_running: bool,
-    pub live_session: Option<StaticStreamingSession>,
+    pub live_worker: Option<std::thread::JoinHandle<()>>,
+    pub live_committed_chars: usize,
     pub live_focus_lost: bool,
+    pub last_output: String,
+    pub last_raw: String,
 }
 
 unsafe impl Send for AppState {}
@@ -270,8 +273,11 @@ pub fn run() {
         target_hwnd: HWND::default(),
         last_error: startup_error,
         was_other_daemon_running: other_running,
-        live_session: None,
+        live_worker: None,
+        live_committed_chars: 0,
         live_focus_lost: false,
+        last_output: String::new(),
+        last_raw: String::new(),
     }));
 
     let running = Arc::new(AtomicBool::new(true));
@@ -288,8 +294,172 @@ pub fn run() {
     }
 }
 
+pub fn start_recording_session(
+    state: &Arc<Mutex<AppState>>,
+    hud: &ui::HudController,
+    prompt_mode: bool,
+) -> bool {
+    let mut st = match state.lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    if st.recording {
+        return false;
+    }
+
+    let target_hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    st.target_hwnd = target_hwnd;
+    st.live_committed_chars = 0;
+    st.live_focus_lost = false;
+
+    // Optional live streaming worker (preview or commit_type, auto-downgrading commit_type to preview in prompt mode)
+    let raw_live_mode = st.config.asr.live_mode.as_str();
+    let effective_live = if prompt_mode && raw_live_mode == "commit_type" {
+        "preview"
+    } else {
+        raw_live_mode
+    };
+
+    let mut live_tx_opt = None;
+    if effective_live != "off" {
+        if let Some(eng) = st.engine.clone() {
+            let live_lang = match st.config.asr.live_language.as_str() {
+                "hi" => "hi",
+                "en" => "en",
+                _ => {
+                    if st.config.language_mode == "hi" {
+                        "hi"
+                    } else {
+                        "en"
+                    }
+                }
+            };
+            let pack = if live_lang == "hi" {
+                eng.hi_pack.as_ref().unwrap_or(&eng.en_pack)
+            } else {
+                &eng.en_pack
+            };
+            let ctx_phrases = st.glossary.build_context_phrases();
+            match pack.new_streaming_session(
+                live_lang,
+                st.config.asr.beam_size,
+                st.config.asr.live_low_cpu,
+                &ctx_phrases,
+                st.config.asr.context_bias_score,
+            ) {
+                Ok(mut sess) => {
+                    let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+                    live_tx_opt = Some(tx);
+                    let hud_copy = *hud;
+                    let glossary_copy = st.glossary.clone();
+                    let hindi_script = st.config.hindi_script.clone();
+                    let is_commit_type = effective_live == "commit_type";
+                    let state_clone = state.clone();
+                    let target_raw = target_hwnd.0 as usize;
+
+                    let handle = std::thread::Builder::new()
+                        .name("lw-live-asr".into())
+                        .spawn(move || {
+                            let mut buf: Vec<f32> = Vec::with_capacity(3200);
+                            let mut focus_lost = false;
+                            let mut typed_chars: usize = 0;
+
+                            while let Ok(chunk) = rx.recv() {
+                                buf.extend_from_slice(&chunk);
+                                // Drain any queued chunks to avoid lag buildup
+                                while let Ok(more) = rx.try_recv() {
+                                    buf.extend_from_slice(&more);
+                                }
+                                // Push in ~100ms (1600 sample) steps for low-latency streaming
+                                if buf.len() < 1600 {
+                                    continue;
+                                }
+                                let upd = sess.push(&buf);
+                                buf.clear();
+
+                                let display = format_live_segment(
+                                    &upd.display_text,
+                                    &glossary_copy,
+                                    &hindi_script,
+                                );
+                                if !display.is_empty() {
+                                    hud_copy.set_caption(&display);
+                                }
+
+                                if is_commit_type && !upd.newly_committed_delta.is_empty() && !focus_lost {
+                                    let fg = unsafe {
+                                        windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
+                                    };
+                                    if fg.0 as usize != target_raw {
+                                        focus_lost = true;
+                                        if let Ok(mut s) = state_clone.lock() {
+                                            s.live_focus_lost = true;
+                                        }
+                                    } else {
+                                        let delta = format_live_segment(
+                                            &upd.newly_committed_delta,
+                                            &glossary_copy,
+                                            &hindi_script,
+                                        );
+                                        if !delta.is_empty() {
+                                            let with_space = if typed_chars > 0 {
+                                                format!(" {delta}")
+                                            } else {
+                                                delta
+                                            };
+                                            delivery::send_unicode_text(&with_space);
+                                            typed_chars += with_space.len();
+                                            if let Ok(mut s) = state_clone.lock() {
+                                                s.live_committed_chars = typed_chars;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !buf.is_empty() {
+                                let _ = sess.push(&buf);
+                            }
+                            let _ = sess.finish();
+                        })
+                        .ok();
+                    st.live_worker = handle;
+                }
+                Err(e) => {
+                    st.last_error = Some(e.clone());
+                    st.logs.log_daemon(&format!("LIVE_SESSION_ERR {e}"));
+                }
+            }
+        }
+    }
+
+    if let Err(e) = st.recorder.start_recording(live_tx_opt) {
+        st.last_error = Some(e.clone());
+        st.logs.log_daemon(&format!("MIC_START_ERR {e}"));
+        hud.show_status("Mic open failed (see Diagnostics)", ui::COLOR_RED, -1.0);
+        return false;
+    }
+
+    st.recording = true;
+    st.prompt_mode = prompt_mode;
+    st.rec_start = Some(Instant::now());
+    true
+}
+
 pub fn handle_stop_and_transcribe(state: Arc<Mutex<AppState>>, hud: &ui::HudController) {
-    let (pcm, prompt_mode, cfg, glossary, formatter, engine, target_hwnd, data_dir, normal_vk, prompt_vk) = {
+    let (
+        pcm,
+        prompt_mode,
+        cfg,
+        glossary,
+        formatter,
+        engine,
+        target_hwnd,
+        data_dir,
+        normal_vk,
+        prompt_vk,
+        live_worker,
+    ) = {
         let Ok(mut st) = state.lock() else { return };
         if !st.recording {
             return;
@@ -300,9 +470,7 @@ pub fn handle_stop_and_transcribe(state: Arc<Mutex<AppState>>, hud: &ui::HudCont
         let save_wav = st.config.audio.save_last_wav;
         let data_dir_copy = st.data_dir.clone();
         let pcm = st.recorder.stop_recording(save_wav, &data_dir_copy);
-        if let Some(mut sess) = st.live_session.take() {
-            let _ = sess.finish();
-        }
+        let worker = st.live_worker.take();
         let n_vk = HotkeySpec::parse(&st.config.hotkey_normal).vk_code;
         let p_vk = HotkeySpec::parse(&st.config.hotkey_prompt).vk_code;
         (
@@ -316,14 +484,19 @@ pub fn handle_stop_and_transcribe(state: Arc<Mutex<AppState>>, hud: &ui::HudCont
             st.data_dir.clone(),
             n_vk,
             p_vk,
+            worker,
         )
     };
+
+    if let Some(handle) = live_worker {
+        let _ = handle.join();
+    }
 
     hud.hide_caption();
     hud.show_status("Transcribing locally (TinyASR)...", ui::COLOR_SKY, -1.0);
 
     let Some(eng) = engine else {
-        hud.show_status("Engine not loaded (see tray)", ui::COLOR_RED, -1.0);
+        hud.show_status("Engine not loaded (see Diagnostics)", ui::COLOR_RED, -1.0);
         return;
     };
 
@@ -359,23 +532,38 @@ pub fn handle_stop_and_transcribe(state: Arc<Mutex<AppState>>, hud: &ui::HudCont
         hud_color = ui::COLOR_PURPLE;
     }
 
-    let verbatim_winv = if prompt_mode && cfg.prompt_template.save_raw_to_winv {
-        Some(outcome.text.as_str())
-    } else {
+    let (already_live_typed, live_focus_lost) = state
+        .lock()
+        .map(|s| (s.live_committed_chars > 0, s.live_focus_lost))
+        .unwrap_or((false, false));
+
+    let skip_final_paste =
+        cfg.asr.live_mode == "commit_type" && !prompt_mode && already_live_typed && !live_focus_lost;
+
+    let guard_notice = if skip_final_paste {
+        let _ = delivery::try_set_local_clipboard_text(&final_text, true);
+        hud_label = "Typed live (copied)".to_string();
         None
+    } else {
+        let verbatim_winv = if prompt_mode && cfg.prompt_template.save_raw_to_winv {
+            Some(outcome.text.as_str())
+        } else {
+            None
+        };
+        delivery::deliver_text(
+            &final_text,
+            cfg.delivery.use_ghost_paste,
+            prompt_mode,
+            verbatim_winv,
+            target_hwnd,
+            normal_vk,
+            prompt_vk,
+        )
     };
 
-    let guard_notice = delivery::deliver_text(
-        &final_text,
-        cfg.delivery.use_ghost_paste,
-        prompt_mode,
-        verbatim_winv,
-        target_hwnd,
-        normal_vk,
-        prompt_vk,
-    );
-
-    if let Ok(st) = state.lock() {
+    if let Ok(mut st) = state.lock() {
+        st.last_raw = outcome.text.clone();
+        st.last_output = final_text.clone();
         st.telemetry
             .record(outcome.inference_ms, outcome.audio_sec, &final_text);
         // Privacy invariant: NEVER log spoken text to daemon.log or perf.log.
@@ -394,7 +582,11 @@ pub fn handle_stop_and_transcribe(state: Arc<Mutex<AppState>>, hud: &ui::HudCont
         hud_label = notice;
         hud_color = ui::COLOR_AMBER;
     }
-    hud.show_status(&format!("{hud_label} ({} ms)", outcome.inference_ms), hud_color, -1.0);
+    hud.show_status(
+        &format!("{hud_label} ({} ms)", outcome.inference_ms),
+        hud_color,
+        -1.0,
+    );
     let _ = (data_dir, Duration::from_millis(1));
 }
 

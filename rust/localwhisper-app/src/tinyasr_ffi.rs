@@ -4,6 +4,7 @@ use localwhisper_core::router::{AsrPackBackend, LanguageDetectorBackend, LidResu
 use localwhisper_core::streaming::{StreamingEventAccumulator, StreamingUpdate};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
+use std::sync::Mutex;
 
 // Ensure the statically linked `tinyasr` crate (with `c-api` feature) is linked into this binary.
 extern crate tinyasr;
@@ -112,6 +113,7 @@ fn err_buf_to_string(buf: &[c_char]) -> String {
 pub struct StaticTinyAsrPack {
     pack_id: String,
     handle: *mut TinyAsrModels,
+    lock: Mutex<()>,
 }
 
 unsafe impl Send for StaticTinyAsrPack {}
@@ -161,6 +163,7 @@ impl StaticTinyAsrPack {
         Ok(Self {
             pack_id: pack_id.to_string(),
             handle,
+            lock: Mutex::new(()),
         })
     }
 
@@ -172,6 +175,7 @@ impl StaticTinyAsrPack {
         context_phrases: &str,
         context_score: f32,
     ) -> Result<StaticStreamingSession, String> {
+        let _guard = self.lock.lock().map_err(|_| "pack lock poisoned".to_string())?;
         let c_lang = CString::new(lang).map_err(|e| e.to_string())?;
         let mut err = [0 as c_char; 512];
         let sess = unsafe {
@@ -241,6 +245,9 @@ impl AsrPackBackend for StaticTinyAsrPack {
         if pcm16k_mono.is_empty() || self.handle.is_null() {
             return String::new();
         }
+        let Ok(_guard) = self.lock.lock() else {
+            return String::new();
+        };
         let Ok(c_lang) = CString::new(language) else {
             return String::new();
         };
@@ -358,6 +365,7 @@ impl Drop for StaticStreamingSession {
 
 pub struct StaticTinyLid {
     handle: *mut TinylidModel,
+    lock: Mutex<()>,
 }
 
 unsafe impl Send for StaticTinyLid {}
@@ -379,7 +387,7 @@ impl StaticTinyLid {
             return Err("tinylid_set_vad failed".into());
         }
         unsafe { tinylid_set_threads(handle, threads.clamp(1, 8) as u32) };
-        Ok(Self { handle })
+        Ok(Self { handle, lock: Mutex::new(()) })
     }
 }
 
@@ -401,6 +409,9 @@ impl LanguageDetectorBackend for StaticTinyLid {
                 has_speech: false,
             };
         }
+        let Ok(_guard) = self.lock.lock() else {
+            return LidResult { language: "en".into(), probability: 0.0, has_speech: false };
+        };
         let Ok(c_cand) = CString::new(candidates_csv) else {
             return LidResult {
                 language: "en".into(),

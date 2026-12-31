@@ -1,15 +1,22 @@
-use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
     waveInAddBuffer, waveInClose, waveInGetDevCapsW, waveInGetNumDevs, waveInOpen,
     waveInPrepareHeader, waveInReset, waveInStart, waveInStop, waveInUnprepareHeader,
-    CALLBACK_FUNCTION, CALLBACK_NULL, HWAVEIN, WAVEFORMATEX, WAVEHDR, WAVEINCAPSW,
-    WAVE_FORMAT_PCM,
+    CALLBACK_EVENT, CALLBACK_NULL, HWAVEIN, WAVEFORMATEX, WAVEHDR, WAVEINCAPSW, WAVE_FORMAT_PCM,
 };
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
-const WIM_DATA: u32 = 0x03C0;
+const SAMPLE_RATE: usize = 16000;
+const BUF_BYTES: usize = 640; // 20 ms at 16 kHz, 16-bit mono (matches WaveRecorder.cs)
+const BUF_COUNT: usize = 8;
+const WHDR_DONE: u32 = 0x0000_0001;
 
 const VIRTUAL_BLOCKLIST: &[&str] = &[
     "voicemod", "virtual", "vb-audio", "cable ", "stereo mix",
@@ -77,8 +84,8 @@ fn format_16k_mono() -> WAVEFORMATEX {
     WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,
         nChannels: 1,
-        nSamplesPerSec: 16000,
-        nAvgBytesPerSec: 32000,
+        nSamplesPerSec: SAMPLE_RATE as u32,
+        nAvgBytesPerSec: (SAMPLE_RATE * 2) as u32,
         nBlockAlign: 2,
         wBitsPerSample: 16,
         cbSize: 0,
@@ -101,19 +108,27 @@ fn probe_open_16k_mono(dev_id: u32) -> bool {
 
 struct SharedCapture {
     recording: bool,
-    preroll_cap: usize,
-    preroll: VecDeque<f32>,
-    recorded: Vec<f32>,
+    keep_warm: bool,
+    preroll: Vec<u8>,
+    preroll_pos: usize,
+    preroll_len: usize,
+    recorded_bytes: Vec<u8>,
     audio_level: f32,
-    hpf_prev_x: f32,
-    hpf_prev_y: f32,
+    live_tx: Option<Sender<Vec<f32>>>,
 }
+
+struct CaptureThreadState {
+    hwave: HWAVEIN,
+    wait_event: HANDLE,
+    capturing: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+unsafe impl Send for CaptureThreadState {}
 
 pub struct WaveRecorder {
     shared: Arc<Mutex<SharedCapture>>,
-    hwave: HWAVEIN,
-    buffers: Vec<Box<[i16; 1600]>>,
-    headers: Vec<Box<WAVEHDR>>,
+    active: Option<CaptureThreadState>,
     keep_warm: bool,
 }
 
@@ -121,20 +136,20 @@ unsafe impl Send for WaveRecorder {}
 
 impl WaveRecorder {
     pub fn new(preroll_ms: usize) -> Self {
-        let preroll_cap = (16000 * preroll_ms.clamp(100, 1000)) / 1000;
+        let clamped = preroll_ms.clamp(100, 1000);
+        let preroll_bytes = clamped * 32; // 32 bytes/ms @ 16 kHz 16-bit mono
         Self {
             shared: Arc::new(Mutex::new(SharedCapture {
                 recording: false,
-                preroll_cap,
-                preroll: VecDeque::with_capacity(preroll_cap + 1600),
-                recorded: Vec::new(),
+                keep_warm: false,
+                preroll: vec![0u8; preroll_bytes],
+                preroll_pos: 0,
+                preroll_len: 0,
+                recorded_bytes: Vec::with_capacity(65536),
                 audio_level: 0.0,
-                hpf_prev_x: 0.0,
-                hpf_prev_y: 0.0,
+                live_tx: None,
             })),
-            hwave: HWAVEIN::default(),
-            buffers: Vec::new(),
-            headers: Vec::new(),
+            active: None,
             keep_warm: false,
         }
     }
@@ -143,48 +158,67 @@ impl WaveRecorder {
         self.shared.lock().map(|s| s.audio_level).unwrap_or(0.0)
     }
 
-    pub fn set_keep_warm(&mut self, warm: bool) -> Result<(), String> {
-        self.keep_warm = warm;
-        if warm && self.hwave.is_invalid() {
+    pub fn set_keep_warm(&mut self, enabled: bool) -> Result<(), String> {
+        self.keep_warm = enabled;
+        if let Ok(mut s) = self.shared.lock() {
+            s.keep_warm = enabled;
+        }
+        if enabled && self.active.is_none() {
             self.open_device()?;
-        } else if !warm && !self.hwave.is_invalid() {
-            let rec = self.shared.lock().map(|s| s.recording).unwrap_or(false);
-            if !rec {
+        } else if !enabled {
+            let is_rec = self.shared.lock().map(|s| s.recording).unwrap_or(false);
+            if !is_rec && self.active.is_some() {
                 self.close_device();
             }
         }
         Ok(())
     }
 
-    pub fn start_recording(&mut self) -> Result<(), String> {
-        if self.hwave.is_invalid() {
+    pub fn start_recording(&mut self, live_tx: Option<Sender<Vec<f32>>>) -> Result<(), String> {
+        if self.active.is_none() {
             self.open_device()?;
         }
         if let Ok(mut s) = self.shared.lock() {
-            s.recorded.clear();
-            let pre: Vec<f32> = s.preroll.iter().copied().collect();
-            s.recorded.extend(pre);
+            s.recorded_bytes.clear();
+            if s.keep_warm && s.preroll_len > 0 {
+                let cap = s.preroll.len();
+                let start = (s.preroll_pos + cap - s.preroll_len) % cap;
+                let first = s.preroll_len.min(cap - start);
+                let mut pre = Vec::with_capacity(s.preroll_len);
+                pre.extend_from_slice(&s.preroll[start..start + first]);
+                if first < s.preroll_len {
+                    pre.extend_from_slice(&s.preroll[..s.preroll_len - first]);
+                }
+                s.recorded_bytes.extend_from_slice(&pre);
+            }
+            s.live_tx = live_tx;
             s.recording = true;
         }
         Ok(())
     }
 
     pub fn stop_recording(&mut self, save_last_wav: bool, data_dir: &Path) -> Vec<f32> {
-        let mut pcm = if let Ok(mut s) = self.shared.lock() {
+        // Flush trailing 20ms buffers (matches WaveRecorder.cs Thread.Sleep(65))
+        thread::sleep(Duration::from_millis(65));
+        if !self.keep_warm {
+            self.close_device();
+        }
+        let raw_bytes = if let Ok(mut s) = self.shared.lock() {
             s.recording = false;
-            std::mem::take(&mut s.recorded)
+            s.live_tx = None;
+            s.preroll_len = 0;
+            s.preroll_pos = 0;
+            s.audio_level = 0.0;
+            std::mem::take(&mut s.recorded_bytes)
         } else {
             Vec::new()
         };
 
-        if !self.keep_warm {
-            self.close_device();
+        if raw_bytes.len() < 640 {
+            return Vec::new();
         }
 
-        // Soft-limiter gain normalization + 250 ms trailing silence pad
-        normalize_soft_limit(&mut pcm);
-        pcm.extend(std::iter::repeat_n(0.0f32, 4000)); // 250ms @ 16kHz
-
+        let pcm = condition_audio(&raw_bytes);
         if save_last_wav && !pcm.is_empty() {
             let _ = write_wav_16k_mono(&data_dir.join("last_capture.wav"), &pcm);
         }
@@ -194,15 +228,22 @@ impl WaveRecorder {
     pub fn cancel_recording(&mut self) {
         if let Ok(mut s) = self.shared.lock() {
             s.recording = false;
-            s.recorded.clear();
+            s.live_tx = None;
+            s.recorded_bytes.clear();
+            s.preroll_len = 0;
+            s.preroll_pos = 0;
+            s.audio_level = 0.0;
         }
-        if !self.keep_warm {
+        if !self.keep_warm && self.active.is_some() {
             self.close_device();
         }
     }
 
     pub fn stop_all(&mut self) {
         self.keep_warm = false;
+        if let Ok(mut s) = self.shared.lock() {
+            s.keep_warm = false;
+        }
         self.cancel_recording();
         self.close_device();
     }
@@ -211,128 +252,248 @@ impl WaveRecorder {
         let (dev_id, _name) =
             select_best_hardware_mic().ok_or_else(|| "No hardware microphone found".to_string())?;
         let fmt = format_16k_mono();
+        let wait_event = unsafe { CreateEventW(None, false, false, None) }
+            .map_err(|e| format!("CreateEventW failed: {e}"))?;
+
         let mut h = HWAVEIN::default();
-        let ctx_ptr = Arc::as_ptr(&self.shared) as usize;
         let rc = unsafe {
             waveInOpen(
                 Some(&mut h),
                 dev_id,
                 &fmt,
-                wave_in_proc as usize,
-                ctx_ptr,
-                CALLBACK_FUNCTION,
+                wait_event.0 as usize,
+                0,
+                CALLBACK_EVENT,
             )
         };
-        if rc != 0 {
-            return Err(format!("waveInOpen failed (rc={rc})"));
-        }
-        self.hwave = h;
-        self.buffers.clear();
-        self.headers.clear();
-
-        for _ in 0..4 {
-            let mut buf = Box::new([0i16; 1600]); // 100ms chunks
-            let mut hdr = Box::new(WAVEHDR {
-                lpData: windows::core::PSTR(buf.as_mut_ptr() as *mut u8),
-                dwBufferLength: (1600 * 2) as u32,
-                ..Default::default()
-            });
+        if rc != 0 || h.is_invalid() {
             unsafe {
-                let _ = waveInPrepareHeader(
-                    self.hwave,
-                    hdr.as_mut(),
-                    std::mem::size_of::<WAVEHDR>() as u32,
-                );
-                let _ = waveInAddBuffer(
-                    self.hwave,
-                    hdr.as_mut(),
-                    std::mem::size_of::<WAVEHDR>() as u32,
-                );
+                let _ = CloseHandle(wait_event);
             }
-            self.buffers.push(buf);
-            self.headers.push(hdr);
+            return Err(format!("Mic open failed (waveInOpen rc={rc})"));
         }
-        unsafe {
-            let _ = waveInStart(self.hwave);
-        }
+
+        let capturing = Arc::new(AtomicBool::new(true));
+        let cap_flag = capturing.clone();
+        let shared = self.shared.clone();
+        let h_raw = h.0 as usize;
+        let ev_raw = wait_event.0 as usize;
+
+        let worker = thread::Builder::new()
+            .name("lw-wavein".into())
+            .spawn(move || {
+                capture_loop(
+                    HWAVEIN(h_raw as *mut core::ffi::c_void),
+                    HANDLE(ev_raw as *mut core::ffi::c_void),
+                    cap_flag,
+                    shared,
+                );
+            })
+            .map_err(|e| format!("Failed to spawn capture thread: {e}"))?;
+
+        self.active = Some(CaptureThreadState {
+            hwave: h,
+            wait_event,
+            capturing,
+            worker: Some(worker),
+        });
         Ok(())
     }
 
     fn close_device(&mut self) {
-        if self.hwave.is_invalid() {
+        let Some(mut act) = self.active.take() else {
             return;
+        };
+        act.capturing.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = waveInStop(act.hwave);
+            let _ = waveInReset(act.hwave);
+            let _ = SetEvent(act.wait_event);
+        }
+        if let Some(worker) = act.worker.take() {
+            let _ = worker.join();
         }
         unsafe {
-            let _ = waveInStop(self.hwave);
-            let _ = waveInReset(self.hwave);
-            for hdr in &mut self.headers {
-                let _ = waveInUnprepareHeader(
-                    self.hwave,
-                    hdr.as_mut(),
-                    std::mem::size_of::<WAVEHDR>() as u32,
-                );
-            }
-            let _ = waveInClose(self.hwave);
+            let _ = waveInClose(act.hwave);
+            let _ = CloseHandle(act.wait_event);
         }
-        self.hwave = HWAVEIN::default();
-        self.headers.clear();
-        self.buffers.clear();
     }
 }
 
-unsafe extern "system" fn wave_in_proc(
-    hwi: HWAVEIN,
-    u_msg: u32,
-    dw_instance: usize,
-    dw_param1: usize,
-    _dw_param2: usize,
+fn capture_loop(
+    hwave: HWAVEIN,
+    wait_event: HANDLE,
+    capturing: Arc<AtomicBool>,
+    shared: Arc<Mutex<SharedCapture>>,
 ) {
-    if u_msg != WIM_DATA || dw_instance == 0 || dw_param1 == 0 {
+    let hdr_size = std::mem::size_of::<WAVEHDR>() as u32;
+    let mut buffers: Vec<Box<[u8; BUF_BYTES]>> = Vec::with_capacity(BUF_COUNT);
+    let mut headers: Vec<Box<WAVEHDR>> = Vec::with_capacity(BUF_COUNT);
+
+    for _ in 0..BUF_COUNT {
+        let mut buf = Box::new([0u8; BUF_BYTES]);
+        let mut hdr = Box::new(WAVEHDR {
+            lpData: windows::core::PSTR(buf.as_mut_ptr()),
+            dwBufferLength: BUF_BYTES as u32,
+            ..Default::default()
+        });
+        unsafe {
+            let _ = waveInPrepareHeader(hwave, hdr.as_mut(), hdr_size);
+            let _ = waveInAddBuffer(hwave, hdr.as_mut(), hdr_size);
+        }
+        buffers.push(buf);
+        headers.push(hdr);
+    }
+
+    if unsafe { waveInStart(hwave) } != 0 {
+        for hdr in &mut headers {
+            unsafe {
+                let _ = waveInUnprepareHeader(hwave, hdr.as_mut(), hdr_size);
+            }
+        }
         return;
     }
-    let hdr = unsafe { &mut *(dw_param1 as *mut WAVEHDR) };
-    let shared = unsafe { &*(dw_instance as *const Mutex<SharedCapture>) };
 
-    let sample_count = (hdr.dwBytesRecorded as usize) / 2;
-    if sample_count > 0 && !hdr.lpData.0.is_null() {
-        let pcm_i16 = unsafe { std::slice::from_raw_parts(hdr.lpData.0 as *const i16, sample_count) };
-        if let Ok(mut s) = shared.lock() {
-            let mut sum_sq = 0.0f64;
-            for &raw in pcm_i16 {
-                let x = raw as f32 / 32768.0;
-                // 1st-order ~80Hz high-pass filter
-                let y = 0.969 * (s.hpf_prev_y + x - s.hpf_prev_x);
-                s.hpf_prev_x = x;
-                s.hpf_prev_y = y;
-                sum_sq += (y as f64) * (y as f64);
-
-                s.preroll.push_back(y);
-                while s.preroll.len() > s.preroll_cap {
-                    s.preroll.pop_front();
-                }
-                if s.recording {
-                    s.recorded.push(y);
-                }
-            }
-            let rms = (sum_sq / sample_count as f64).sqrt() as f32;
-            s.audio_level = (rms * 7.5).clamp(0.0, 1.0);
+    while capturing.load(Ordering::Relaxed) {
+        unsafe {
+            let _ = WaitForSingleObject(wait_event, 25);
         }
+        let requeue = capturing.load(Ordering::Relaxed);
+        drain_buffers(hwave, &mut buffers, &mut headers, hdr_size, requeue, &shared);
     }
 
-    unsafe {
-        let _ = waveInAddBuffer(hwi, hdr, std::mem::size_of::<WAVEHDR>() as u32);
+    // Final drain and unprepare before waveInClose
+    drain_buffers(hwave, &mut buffers, &mut headers, hdr_size, false, &shared);
+    for hdr in &mut headers {
+        unsafe {
+            let _ = waveInUnprepareHeader(hwave, hdr.as_mut(), hdr_size);
+        }
     }
 }
 
-fn normalize_soft_limit(pcm: &mut [f32]) {
-    let peak = pcm.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
-    if peak < 1e-4 {
+fn drain_buffers(
+    hwave: HWAVEIN,
+    buffers: &mut [Box<[u8; BUF_BYTES]>],
+    headers: &mut [Box<WAVEHDR>],
+    hdr_size: u32,
+    requeue: bool,
+    shared: &Arc<Mutex<SharedCapture>>,
+) {
+    for i in 0..headers.len() {
+        if (headers[i].dwFlags & WHDR_DONE) == 0 {
+            continue;
+        }
+        let recorded = (headers[i].dwBytesRecorded as usize).min(BUF_BYTES);
+        if recorded > 0 {
+            process_chunk(&buffers[i][..recorded], shared);
+        }
+        if requeue {
+            unsafe {
+                let _ = waveInUnprepareHeader(hwave, headers[i].as_mut(), hdr_size);
+            }
+            headers[i].dwFlags = 0;
+            headers[i].dwBytesRecorded = 0;
+            unsafe {
+                let _ = waveInPrepareHeader(hwave, headers[i].as_mut(), hdr_size);
+                let _ = waveInAddBuffer(hwave, headers[i].as_mut(), hdr_size);
+            }
+        }
+    }
+}
+
+fn process_chunk(data: &[u8], shared: &Arc<Mutex<SharedCapture>>) {
+    let sample_count = data.len() / 2;
+    if sample_count == 0 {
         return;
     }
-    let gain = (0.85 / peak).clamp(1.0, 4.0);
-    for s in pcm.iter_mut() {
-        *s = (*s * gain).tanh();
+    let mut sum_sq = 0.0f64;
+    for i in 0..sample_count {
+        let s = i16::from_le_bytes([data[i * 2], data[i * 2 + 1]]) as f64;
+        sum_sq += s * s;
     }
+    let level = ((sum_sq / sample_count as f64).sqrt() / 32768.0 * 7.0).clamp(0.0, 1.0) as f32;
+
+    let live_tx_clone = if let Ok(mut s) = shared.lock() {
+        s.audio_level = level;
+        if s.recording {
+            s.recorded_bytes.extend_from_slice(data);
+            s.live_tx.clone()
+        } else if s.keep_warm && !s.preroll.is_empty() {
+            let cap = s.preroll.len();
+            let mut offset = 0;
+            while offset < data.len() {
+                let chunk = (data.len() - offset).min(cap - s.preroll_pos);
+                let pos = s.preroll_pos;
+                s.preroll[pos..pos + chunk].copy_from_slice(&data[offset..offset + chunk]);
+                s.preroll_pos = (pos + chunk) % cap;
+                s.preroll_len = cap.min(s.preroll_len + chunk);
+                offset += chunk;
+            }
+            None
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(tx) = live_tx_clone {
+        let mut pcm_f = Vec::with_capacity(sample_count);
+        for i in 0..sample_count {
+            let sv = i16::from_le_bytes([data[i * 2], data[i * 2 + 1]]);
+            pcm_f.push(sv as f32 / 32768.0);
+        }
+        let _ = tx.send(pcm_f);
+    }
+}
+
+/// Exact parity with C# WaveRecorder.ConditionAudio:
+/// 1st-order ~80Hz HPF (alpha = 0.969), peak-based gain normalization (only when 0.008 < peak < 0.85,
+/// capped at 6x), soft-limiter ONLY above |0.92|, and 80-sample fade-in/fade-out.
+fn condition_audio(pcm_bytes: &[u8]) -> Vec<f32> {
+    let n = pcm_bytes.len() / 2;
+    let mut samples = vec![0.0f32; n];
+    const HP_ALPHA: f32 = 0.969;
+    let mut prev_in = 0.0f32;
+    let mut prev_out = 0.0f32;
+    let mut peak = 0.0f32;
+
+    for i in 0..n {
+        let x = i16::from_le_bytes([pcm_bytes[i * 2], pcm_bytes[i * 2 + 1]]) as f32 / 32768.0;
+        let y = HP_ALPHA * (prev_out + x - prev_in);
+        prev_in = x;
+        prev_out = y;
+        samples[i] = y;
+        let a = y.abs();
+        if a > peak {
+            peak = a;
+        }
+    }
+
+    let gain = if peak > 0.008 && peak < 0.85 {
+        (0.85 / peak).min(6.0)
+    } else {
+        1.0
+    };
+    let fade = 80.min(n / 4);
+
+    for i in 0..n {
+        let mut v = samples[i] * gain;
+        if v > 0.92 {
+            v = 0.92 + 0.08 * ((v - 0.92) / 0.08).tanh();
+        } else if v < -0.92 {
+            v = -0.92 + 0.08 * ((v + 0.92) / 0.08).tanh();
+        }
+        if fade > 0 {
+            if i < fade {
+                v *= i as f32 / fade as f32;
+            } else if i >= n - fade {
+                v *= (n - 1 - i) as f32 / fade as f32;
+            }
+        }
+        samples[i] = v;
+    }
+    samples
 }
 
 fn write_wav_16k_mono(path: &Path, pcm: &[f32]) -> std::io::Result<()> {
@@ -344,15 +505,15 @@ fn write_wav_16k_mono(path: &Path, pcm: &[f32]) -> std::io::Result<()> {
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes()); // PCM
     out.extend_from_slice(&1u16.to_le_bytes()); // mono
-    out.extend_from_slice(&16000u32.to_le_bytes());
-    out.extend_from_slice(&32000u32.to_le_bytes());
+    out.extend_from_slice(&(SAMPLE_RATE as u32).to_le_bytes());
+    out.extend_from_slice(&((SAMPLE_RATE * 2) as u32).to_le_bytes());
     out.extend_from_slice(&2u16.to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_bytes.to_le_bytes());
     for &s in pcm {
-        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-        out.extend_from_slice(&v.to_le_bytes());
+        let clamped = (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+        out.extend_from_slice(&clamped.to_le_bytes());
     }
     fs::write(path, out)
 }

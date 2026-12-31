@@ -3,7 +3,8 @@ use crate::win::hotkey::{
     GlobalHotkeyHook, WM_LW_HOTKEY_CANCEL, WM_LW_HOTKEY_NORMAL, WM_LW_HOTKEY_PROMPT,
 };
 use crate::win::{
-    coexistence, current_process_ram_mb, handle_stop_and_transcribe, save_config_local, AppState,
+    coexistence, current_process_ram_mb, delivery, handle_stop_and_transcribe, load_formatter,
+    load_glossary, save_config_local, start_recording_session, AppState,
 };
 use localwhisper_core::coexistence::{
     ConflictAction, ConflictChoice, ConflictEvaluationInput, ConflictStateMachine,
@@ -21,17 +22,19 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    KillTimer, LoadIconW, MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, IDI_APPLICATION,
-    IDNO, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNOCANCEL, MF_CHECKED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_PAINT, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    KillTimer, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
+    IDI_APPLICATION, IDNO, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNOCANCEL,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SW_HIDE,
+    SW_SHOWNORMAL, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const COLOR_EMERALD: u32 = 0x0081B910; // RGB(16, 185, 129) in BGR
@@ -41,11 +44,14 @@ pub const COLOR_PURPLE: u32 = 0x00F755A8;  // RGB(168, 85, 247)
 pub const COLOR_AMBER: u32 = 0x000B9EF5;   // RGB(245, 158, 11)
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
+const WM_LW_HIDE_HUD_LATER: u32 = WM_APP + 2;
 const TIMER_REC_HUD: usize = 1;
 const TIMER_COEXIST: usize = 2;
 const TIMER_HIDE_HUD: usize = 3;
 
 // Tray menu command IDs
+const CMD_DICTATE_NORMAL: usize = 1000;
+const CMD_DICTATE_PROMPT: usize = 999;
 const CMD_LANG_HINGLISH: usize = 1001;
 const CMD_LANG_EN: usize = 1002;
 const CMD_LANG_HI: usize = 1003;
@@ -55,12 +61,45 @@ const CMD_SCRIPT_LATIN: usize = 1011;
 const CMD_LIVE_OFF: usize = 1020;
 const CMD_LIVE_PREVIEW: usize = 1021;
 const CMD_LIVE_COMMIT: usize = 1022;
+const CMD_LIVE_LANG_AUTO: usize = 1025;
+const CMD_LIVE_LANG_EN: usize = 1026;
+const CMD_LIVE_LANG_HI: usize = 1027;
+const CMD_COPY_LAST_OUT: usize = 1028;
+const CMD_COPY_LAST_RAW: usize = 1029;
 const CMD_TOGGLE_WARM_MIC: usize = 1030;
 const CMD_TOGGLE_GHOST_PASTE: usize = 1031;
 const CMD_TOGGLE_SAVE_WAV: usize = 1032;
+const CMD_TOGGLE_HALLUC: usize = 1033;
+const CMD_TOGGLE_PROMPT_TMPL: usize = 1034;
+const CMD_TOGGLE_SAVE_WINV: usize = 1035;
+const CMD_TOGGLE_WARM_BOTH: usize = 1036;
+const CMD_BEAM_BASE: usize = 1100;   // 1101..=1104
+const CMD_THREAD_BASE: usize = 1110; // 1111..=1118
+const CMD_PAD_100: usize = 1121;
+const CMD_PAD_200: usize = 1122;
+const CMD_PAD_250: usize = 1123;
+const CMD_PAD_400: usize = 1124;
+const CMD_PAD_600: usize = 1125;
 const CMD_STATS: usize = 1040;
 const CMD_COEXIST_CHECK: usize = 1041;
+const CMD_COEXIST_TAKEOVER: usize = 1042;
+const CMD_COEXIST_DETECT: usize = 1043;
+const CMD_COEXIST_AUTOPAUSE: usize = 1044;
+const CMD_COEXIST_AUTORESUME: usize = 1045;
+const CMD_CONFLICT_ASK: usize = 1046;
+const CMD_CONFLICT_TAKEOVER: usize = 1047;
+const CMD_CONFLICT_STANDBY: usize = 1048;
+const CMD_CONFLICT_EXIT: usize = 1049;
 const CMD_PAUSE: usize = 1050;
+const CMD_OPEN_CONFIG: usize = 1060;
+const CMD_OPEN_GLOSSARY: usize = 1061;
+const CMD_OPEN_TEMPLATES: usize = 1062;
+const CMD_RELOAD_CONFIG: usize = 1063;
+const CMD_DIAG_LAST_ERR: usize = 1070;
+const CMD_DIAG_VERIFY: usize = 1071;
+const CMD_DIAG_OPEN_LOG: usize = 1072;
+const CMD_DIAG_OPEN_DIR: usize = 1073;
+const CMD_DIAG_CLEAR_LOGS: usize = 1074;
 const CMD_EXIT: usize = 1099;
 
 fn wide_z(s: &str) -> Vec<u16> {
@@ -312,15 +351,54 @@ fn current_hud() -> HudController {
     }
 }
 
+fn shell_open(path: &std::path::Path) {
+    let op = wide_z("open");
+    let target = wide_z(&path.to_string_lossy());
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 fn show_tray_context_menu(hwnd: HWND) {
     let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) else {
         return;
     };
     let Ok(st) = state.lock() else { return };
 
+    let flag = |checked: bool| {
+        if checked {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        }
+    };
+
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let flag = |cond: bool| if cond { MF_STRING | MF_CHECKED } else { MF_STRING };
+
+        // Header
+        let hdr = format!("LocalWhisper v{} (Offline Tier 0)", embedded::APP_VERSION);
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(wide_z(&hdr).as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(wide_z("Privacy: 0 bytes sent externally").as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        // Direct dictation triggers
+        let start_lbl = if st.recording {
+            format!("Stop Dictation ({})", st.config.hotkey_normal)
+        } else {
+            format!("Start Dictation ({})", st.config.hotkey_normal)
+        };
+        let prompt_lbl = format!("Dictate as Template Prompt ({})", st.config.hotkey_prompt);
+        let _ = AppendMenuW(menu, MF_STRING, CMD_DICTATE_NORMAL, PCWSTR(wide_z(&start_lbl).as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_DICTATE_PROMPT, PCWSTR(wide_z(&prompt_lbl).as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
         // Language Mode submenu
         if let Ok(lang_sub) = CreatePopupMenu() {
@@ -331,34 +409,120 @@ fn show_tray_context_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, MF_POPUP, lang_sub.0 as usize, PCWSTR(wide_z("Language Mode").as_ptr()));
         }
 
-        // Hindi Output submenu
+        // Hindi Script submenu
         if let Ok(script_sub) = CreatePopupMenu() {
+            let _ = AppendMenuW(script_sub, flag(st.config.hindi_script == "latin"), CMD_SCRIPT_LATIN, PCWSTR(wide_z("Romanized (Latin)").as_ptr()));
             let _ = AppendMenuW(script_sub, flag(st.config.hindi_script == "devanagari"), CMD_SCRIPT_DEV, PCWSTR(wide_z("Devanagari").as_ptr()));
-            let _ = AppendMenuW(script_sub, flag(st.config.hindi_script == "latin"), CMD_SCRIPT_LATIN, PCWSTR(wide_z("Romanized Latin").as_ptr()));
             let _ = AppendMenuW(menu, MF_POPUP, script_sub.0 as usize, PCWSTR(wide_z("Hindi Output").as_ptr()));
         }
 
-        // Live Streaming submenu
+        // Live Streaming submenu (+ Streaming Language)
         if let Ok(live_sub) = CreatePopupMenu() {
             let _ = AppendMenuW(live_sub, flag(st.config.asr.live_mode == "off"), CMD_LIVE_OFF, PCWSTR(wide_z("Off (Final Pass Only)").as_ptr()));
             let _ = AppendMenuW(live_sub, flag(st.config.asr.live_mode == "preview"), CMD_LIVE_PREVIEW, PCWSTR(wide_z("HUD Caption Preview").as_ptr()));
             let _ = AppendMenuW(live_sub, flag(st.config.asr.live_mode == "commit_type"), CMD_LIVE_COMMIT, PCWSTR(wide_z("Live Commit-to-App Typing").as_ptr()));
+            let _ = AppendMenuW(live_sub, MF_SEPARATOR, 0, PCWSTR::null());
+            if let Ok(ll_sub) = CreatePopupMenu() {
+                let _ = AppendMenuW(ll_sub, flag(st.config.asr.live_language == "auto"), CMD_LIVE_LANG_AUTO, PCWSTR(wide_z("Auto (Match Language Mode)").as_ptr()));
+                let _ = AppendMenuW(ll_sub, flag(st.config.asr.live_language == "en"), CMD_LIVE_LANG_EN, PCWSTR(wide_z("English (EN)").as_ptr()));
+                let _ = AppendMenuW(ll_sub, flag(st.config.asr.live_language == "hi"), CMD_LIVE_LANG_HI, PCWSTR(wide_z("Hindi (HI)").as_ptr()));
+                let _ = AppendMenuW(live_sub, MF_POPUP, ll_sub.0 as usize, PCWSTR(wide_z("Streaming Language").as_ptr()));
+            }
             let _ = AppendMenuW(menu, MF_POPUP, live_sub.0 as usize, PCWSTR(wide_z("Live Streaming").as_ptr()));
+        }
+
+        // Copy Last submenu
+        if let Ok(copy_sub) = CreatePopupMenu() {
+            let out_flag = if st.last_output.is_empty() { MF_STRING | MF_GRAYED } else { MF_STRING };
+            let raw_flag = if st.last_raw.is_empty() { MF_STRING | MF_GRAYED } else { MF_STRING };
+            let _ = AppendMenuW(copy_sub, out_flag, CMD_COPY_LAST_OUT, PCWSTR(wide_z("Last Output").as_ptr()));
+            let _ = AppendMenuW(copy_sub, raw_flag, CMD_COPY_LAST_RAW, PCWSTR(wide_z("Verbatim Speech (Raw)").as_ptr()));
+            let _ = AppendMenuW(menu, MF_POPUP, copy_sub.0 as usize, PCWSTR(wide_z("Copy Last").as_ptr()));
         }
 
         // Audio & Output submenu
         if let Ok(audio_sub) = CreatePopupMenu() {
-            let _ = AppendMenuW(audio_sub, flag(st.config.audio.always_warm_mic), CMD_TOGGLE_WARM_MIC, PCWSTR(wide_z("Always-Warm Mic (350 ms pre-roll)").as_ptr()));
+            let warm_lbl = format!("Always-Warm Mic ({} ms pre-roll)", st.config.audio.preroll_ms);
+            let _ = AppendMenuW(audio_sub, flag(st.config.audio.always_warm_mic), CMD_TOGGLE_WARM_MIC, PCWSTR(wide_z(&warm_lbl).as_ptr()));
             let _ = AppendMenuW(audio_sub, flag(st.config.delivery.use_ghost_paste), CMD_TOGGLE_GHOST_PASTE, PCWSTR(wide_z("Instant Ghost Paste (Ctrl+V)").as_ptr()));
-            let _ = AppendMenuW(audio_sub, flag(st.config.audio.save_last_wav), CMD_TOGGLE_SAVE_WAV, PCWSTR(wide_z("Save last_capture.wav (Diagnostic)").as_ptr()));
+            let _ = AppendMenuW(audio_sub, flag(st.config.audio.save_last_wav), CMD_TOGGLE_SAVE_WAV, PCWSTR(wide_z("Save last_capture.wav").as_ptr()));
+            let _ = AppendMenuW(audio_sub, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(audio_sub, flag(st.config.prompt_template.enabled), CMD_TOGGLE_PROMPT_TMPL, PCWSTR(wide_z("Offline Prompt Templates").as_ptr()));
+            let _ = AppendMenuW(audio_sub, flag(st.config.prompt_template.save_raw_to_winv), CMD_TOGGLE_SAVE_WINV, PCWSTR(wide_z("Save Verbatim to Win+V History").as_ptr()));
             let _ = AppendMenuW(menu, MF_POPUP, audio_sub.0 as usize, PCWSTR(wide_z("Audio & Output").as_ptr()));
         }
 
+        // Settings & Tuning submenu
+        if let Ok(set_sub) = CreatePopupMenu() {
+            let _ = AppendMenuW(set_sub, flag(st.config.asr.keep_both_packs_warm), CMD_TOGGLE_WARM_BOTH, PCWSTR(wide_z("Keep Both EN & HI Packs Warm").as_ptr()));
+            let _ = AppendMenuW(set_sub, flag(st.config.asr.silence_hallucination_filter), CMD_TOGGLE_HALLUC, PCWSTR(wide_z("Filter Silence & Hallucinations").as_ptr()));
+            if let Ok(beam_sub) = CreatePopupMenu() {
+                for b in 1..=4usize {
+                    let lbl = format!("Beam {b}{}", if b == 2 { " (Default)" } else { "" });
+                    let _ = AppendMenuW(beam_sub, flag(st.config.asr.beam_size as usize == b), CMD_BEAM_BASE + b, PCWSTR(wide_z(&lbl).as_ptr()));
+                }
+                let _ = AppendMenuW(set_sub, MF_POPUP, beam_sub.0 as usize, PCWSTR(wide_z("Beam Size").as_ptr()));
+            }
+            if let Ok(thr_sub) = CreatePopupMenu() {
+                for t_cnt in 1..=8usize {
+                    let lbl = format!("{t_cnt} threads");
+                    let _ = AppendMenuW(thr_sub, flag(st.config.asr.num_threads == t_cnt), CMD_THREAD_BASE + t_cnt, PCWSTR(wide_z(&lbl).as_ptr()));
+                }
+                let _ = AppendMenuW(set_sub, MF_POPUP, thr_sub.0 as usize, PCWSTR(wide_z("CPU Threads (Restart to Apply)").as_ptr()));
+            }
+            if let Ok(pad_sub) = CreatePopupMenu() {
+                for (ms, cmd_id) in [(100, CMD_PAD_100), (200, CMD_PAD_200), (250, CMD_PAD_250), (400, CMD_PAD_400), (600, CMD_PAD_600)] {
+                    let lbl = format!("{ms} ms");
+                    let _ = AppendMenuW(pad_sub, flag(st.config.asr.pad_ms == ms), cmd_id, PCWSTR(wide_z(&lbl).as_ptr()));
+                }
+                let _ = AppendMenuW(set_sub, MF_POPUP, pad_sub.0 as usize, PCWSTR(wide_z("Silence Pad").as_ptr()));
+            }
+            let _ = AppendMenuW(set_sub, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(set_sub, MF_STRING, CMD_OPEN_CONFIG, PCWSTR(wide_z("Edit config.local.json...").as_ptr()));
+            let _ = AppendMenuW(set_sub, MF_STRING, CMD_OPEN_GLOSSARY, PCWSTR(wide_z("Edit glossary.txt...").as_ptr()));
+            let _ = AppendMenuW(set_sub, MF_STRING, CMD_OPEN_TEMPLATES, PCWSTR(wide_z("Edit offline_templates.md...").as_ptr()));
+            let _ = AppendMenuW(set_sub, MF_STRING, CMD_RELOAD_CONFIG, PCWSTR(wide_z("Reload Config & Glossary").as_ptr()));
+            let _ = AppendMenuW(menu, MF_POPUP, set_sub.0 as usize, PCWSTR(wide_z("Settings").as_ptr()));
+        }
+
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        // Daemon Coexistence submenu
+        if let Ok(co_sub) = CreatePopupMenu() {
+            let _ = AppendMenuW(co_sub, MF_STRING, CMD_COEXIST_TAKEOVER, PCWSTR(wide_z("Take Over Win+D (Stop GroqWhisper)").as_ptr()));
+            let _ = AppendMenuW(co_sub, MF_STRING, CMD_COEXIST_CHECK, PCWSTR(wide_z("Check for GroqWhisper Now").as_ptr()));
+            let _ = AppendMenuW(co_sub, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(co_sub, flag(st.config.coexistence.detect_groq_whisper), CMD_COEXIST_DETECT, PCWSTR(wide_z("Detect GroqWhisper (Read-Only Mutex)").as_ptr()));
+            let _ = AppendMenuW(co_sub, flag(st.config.coexistence.auto_pause_on_conflict), CMD_COEXIST_AUTOPAUSE, PCWSTR(wide_z("Auto-Pause Win+D on Conflict").as_ptr()));
+            let _ = AppendMenuW(co_sub, flag(st.config.coexistence.auto_resume_when_other_exits), CMD_COEXIST_AUTORESUME, PCWSTR(wide_z("Offer Resume When GroqWhisper Exits").as_ptr()));
+            if let Ok(pol_sub) = CreatePopupMenu() {
+                let pol = st.config.coexistence.on_startup_conflict.as_str();
+                let _ = AppendMenuW(pol_sub, flag(pol == "ask"), CMD_CONFLICT_ASK, PCWSTR(wide_z("Ask on Startup").as_ptr()));
+                let _ = AppendMenuW(pol_sub, flag(pol == "take_over"), CMD_CONFLICT_TAKEOVER, PCWSTR(wide_z("Take Over Automatically").as_ptr()));
+                let _ = AppendMenuW(pol_sub, flag(pol == "standby"), CMD_CONFLICT_STANDBY, PCWSTR(wide_z("Start in Standby").as_ptr()));
+                let _ = AppendMenuW(pol_sub, flag(pol == "exit"), CMD_CONFLICT_EXIT, PCWSTR(wide_z("Exit").as_ptr()));
+                let _ = AppendMenuW(co_sub, MF_POPUP, pol_sub.0 as usize, PCWSTR(wide_z("Startup Conflict Policy").as_ptr()));
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, co_sub.0 as usize, PCWSTR(wide_z("Daemon Coexistence").as_ptr()));
+        }
+
+        // Offline Stats & Privacy
         let _ = AppendMenuW(menu, MF_STRING, CMD_STATS, PCWSTR(wide_z("Offline Stats & Privacy...").as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_COEXIST_CHECK, PCWSTR(wide_z("Daemon Coexistence Check...").as_ptr()));
-        let _ = AppendMenuW(menu, flag(st.paused), CMD_PAUSE, PCWSTR(wide_z("Pause Hotkeys").as_ptr()));
+
+        // Diagnostics submenu
+        if let Ok(diag_sub) = CreatePopupMenu() {
+            let err_flag = if st.last_error.is_some() { MF_STRING } else { MF_STRING | MF_GRAYED };
+            let _ = AppendMenuW(diag_sub, err_flag, CMD_DIAG_LAST_ERR, PCWSTR(wide_z("View Last Error Details...").as_ptr()));
+            let _ = AppendMenuW(diag_sub, MF_STRING, CMD_DIAG_VERIFY, PCWSTR(wide_z("Verify Embedded Checksums...").as_ptr()));
+            let _ = AppendMenuW(diag_sub, MF_STRING, CMD_DIAG_OPEN_LOG, PCWSTR(wide_z("Open daemon.log").as_ptr()));
+            let _ = AppendMenuW(diag_sub, MF_STRING, CMD_DIAG_OPEN_DIR, PCWSTR(wide_z("Open Data Folder").as_ptr()));
+            let _ = AppendMenuW(diag_sub, MF_STRING, CMD_DIAG_CLEAR_LOGS, PCWSTR(wide_z("Clear Transient Logs").as_ptr()));
+            let _ = AppendMenuW(menu, MF_POPUP, diag_sub.0 as usize, PCWSTR(wide_z("Diagnostics").as_ptr()));
+        }
+
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let pause_lbl = if st.paused { "Resume Hotkeys" } else { "Pause Hotkeys" };
+        let _ = AppendMenuW(menu, flag(st.paused), CMD_PAUSE, PCWSTR(wide_z(pause_lbl).as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(wide_z("Exit").as_ptr()));
 
         let mut pt = POINT::default();
@@ -366,6 +530,42 @@ fn show_tray_context_menu(hwnd: HWND) {
         let _ = SetForegroundWindow(hwnd);
         let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
         let _ = DestroyMenu(menu);
+    }
+}
+
+fn trigger_dictation_toggle(hwnd: HWND, prompt_mode: bool) {
+    let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) else {
+        return;
+    };
+    let hud = current_hud();
+    let is_rec = state.lock().map(|s| s.recording).unwrap_or(false);
+    if !is_rec {
+        unsafe { let _ = KillTimer(hwnd, TIMER_HIDE_HUD); }
+        if start_recording_session(&state, &hud, prompt_mode) {
+            GlobalHotkeyHook::set_recording(true);
+            let col = if prompt_mode { COLOR_PURPLE } else { COLOR_RED };
+            let lbl = if prompt_mode { "TEMPLATE REC  00:00" } else { "REC  00:00" };
+            hud.show_status(lbl, col, 0.1);
+            unsafe { SetTimer(hwnd, TIMER_REC_HUD, 60, None); }
+        } else {
+            unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 2600, None); }
+        }
+    } else {
+        GlobalHotkeyHook::set_recording(false);
+        unsafe { let _ = KillTimer(hwnd, TIMER_REC_HUD); }
+        let st_clone = state.clone();
+        let tray_raw = hwnd.0 as usize;
+        std::thread::spawn(move || {
+            handle_stop_and_transcribe(st_clone, &hud);
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(tray_raw as *mut core::ffi::c_void),
+                    WM_LW_HIDE_HUD_LATER,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
     }
 }
 
@@ -377,47 +577,31 @@ unsafe extern "system" fn tray_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_TRAY_ICON => {
-            if lparam.0 as u32 == WM_RBUTTONUP {
+            let ev = lparam.0 as u32;
+            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
                 show_tray_context_menu(hwnd);
             }
             return LRESULT(0);
         }
+        WM_LW_HIDE_HUD_LATER => {
+            unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 2400, None); }
+            return LRESULT(0);
+        }
         WM_LW_HOTKEY_NORMAL | WM_LW_HOTKEY_PROMPT => {
-            let prompt_mode = msg == WM_LW_HOTKEY_PROMPT;
-            if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
-                let hud = current_hud();
-                let is_rec = state.lock().map(|s| s.recording).unwrap_or(false);
-                if !is_rec {
-                    if let Ok(mut st) = state.lock() {
-                        st.target_hwnd = unsafe { GetForegroundWindow() };
-                        if st.recorder.start_recording().is_ok() {
-                            st.recording = true;
-                            st.prompt_mode = prompt_mode;
-                            st.rec_start = Some(Instant::now());
-                            GlobalHotkeyHook::set_recording(true);
-                            let col = if prompt_mode { COLOR_PURPLE } else { COLOR_RED };
-                            let lbl = if prompt_mode { "TEMPLATE REC  00:00" } else { "REC  00:00" };
-                            hud.show_status(lbl, col, 0.1);
-                            unsafe { SetTimer(hwnd, TIMER_REC_HUD, 60, None); }
-                        }
-                    }
-                } else {
-                    GlobalHotkeyHook::set_recording(false);
-                    unsafe { let _ = KillTimer(hwnd, TIMER_REC_HUD); }
-                    let st_clone = state.clone();
-                    std::thread::spawn(move || {
-                        handle_stop_and_transcribe(st_clone, &hud);
-                    });
-                    unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 2400, None); }
-                }
-            }
+            trigger_dictation_toggle(hwnd, msg == WM_LW_HOTKEY_PROMPT);
             return LRESULT(0);
         }
         WM_LW_HOTKEY_CANCEL => {
             if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
-                if let Ok(mut st) = state.lock() {
+                let worker = if let Ok(mut st) = state.lock() {
                     st.recording = false;
                     st.recorder.cancel_recording();
+                    st.live_worker.take()
+                } else {
+                    None
+                };
+                if let Some(h) = worker {
+                    let _ = h.join();
                 }
                 GlobalHotkeyHook::set_recording(false);
                 unsafe { let _ = KillTimer(hwnd, TIMER_REC_HUD); }
@@ -477,6 +661,8 @@ unsafe extern "system" fn tray_wnd_proc(
             let cmd = wparam.0 & 0xFFFF;
             if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
                 match cmd {
+                    CMD_DICTATE_NORMAL => trigger_dictation_toggle(hwnd, false),
+                    CMD_DICTATE_PROMPT => trigger_dictation_toggle(hwnd, true),
                     CMD_LANG_HINGLISH | CMD_LANG_EN | CMD_LANG_HI | CMD_LANG_AUTO => {
                         if let Ok(mut st) = state.lock() {
                             st.config.language_mode = match cmd {
@@ -510,6 +696,32 @@ unsafe extern "system" fn tray_wnd_proc(
                             save_config_local(&mut st.config, &dir);
                         }
                     }
+                    CMD_LIVE_LANG_AUTO | CMD_LIVE_LANG_EN | CMD_LIVE_LANG_HI => {
+                        if let Ok(mut st) = state.lock() {
+                            st.config.asr.live_language = match cmd {
+                                CMD_LIVE_LANG_EN => "en",
+                                CMD_LIVE_LANG_HI => "hi",
+                                _ => "auto",
+                            }
+                            .into();
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                        }
+                    }
+                    CMD_COPY_LAST_OUT | CMD_COPY_LAST_RAW => {
+                        if let Ok(st) = state.lock() {
+                            let text = if cmd == CMD_COPY_LAST_RAW {
+                                &st.last_raw
+                            } else {
+                                &st.last_output
+                            };
+                            if !text.is_empty() {
+                                let _ = delivery::try_set_local_clipboard_text(text, true);
+                                current_hud().show_status("Copied to clipboard", COLOR_EMERALD, -1.0);
+                                unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 1400, None); }
+                            }
+                        }
+                    }
                     CMD_TOGGLE_WARM_MIC => {
                         if let Ok(mut st) = state.lock() {
                             st.config.audio.always_warm_mic = !st.config.audio.always_warm_mic;
@@ -533,6 +745,166 @@ unsafe extern "system" fn tray_wnd_proc(
                             save_config_local(&mut st.config, &dir);
                         }
                     }
+                    CMD_TOGGLE_HALLUC => {
+                        if let Ok(mut st) = state.lock() {
+                            st.config.asr.silence_hallucination_filter = !st.config.asr.silence_hallucination_filter;
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                        }
+                    }
+                    CMD_TOGGLE_PROMPT_TMPL => {
+                        if let Ok(mut st) = state.lock() {
+                            st.config.prompt_template.enabled = !st.config.prompt_template.enabled;
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                        }
+                    }
+                    CMD_TOGGLE_SAVE_WINV => {
+                        if let Ok(mut st) = state.lock() {
+                            st.config.prompt_template.save_raw_to_winv = !st.config.prompt_template.save_raw_to_winv;
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                        }
+                    }
+                    CMD_TOGGLE_WARM_BOTH => {
+                        if let Ok(mut st) = state.lock() {
+                            st.config.asr.keep_both_packs_warm = !st.config.asr.keep_both_packs_warm;
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                        }
+                    }
+                    c if (CMD_BEAM_BASE + 1..=CMD_BEAM_BASE + 4).contains(&c) => {
+                        if let Ok(mut st) = state.lock() {
+                            st.config.asr.beam_size = (c - CMD_BEAM_BASE) as u32;
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                        }
+                    }
+                    c if (CMD_THREAD_BASE + 1..=CMD_THREAD_BASE + 8).contains(&c) => {
+                        if let Ok(mut st) = state.lock() {
+                            st.config.asr.num_threads = c - CMD_THREAD_BASE;
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                        }
+                    }
+                    CMD_PAD_100 | CMD_PAD_200 | CMD_PAD_250 | CMD_PAD_400 | CMD_PAD_600 => {
+                        if let Ok(mut st) = state.lock() {
+                            st.config.asr.pad_ms = match cmd {
+                                CMD_PAD_100 => 100,
+                                CMD_PAD_200 => 200,
+                                CMD_PAD_400 => 400,
+                                CMD_PAD_600 => 600,
+                                _ => 250,
+                            };
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                        }
+                    }
+                    CMD_OPEN_CONFIG => {
+                        if let Ok(mut st) = state.lock() {
+                            let dir = st.data_dir.clone();
+                            let cfg_path = dir.join("config.local.json");
+                            if !cfg_path.exists() {
+                                save_config_local(&mut st.config, &dir);
+                            }
+                            shell_open(&cfg_path);
+                        }
+                    }
+                    CMD_OPEN_GLOSSARY => {
+                        if let Ok(st) = state.lock() {
+                            let gpath = st.data_dir.join("glossary.txt");
+                            if !gpath.exists() {
+                                let _ = std::fs::write(&gpath, embedded::DEFAULT_GLOSSARY_TXT);
+                            }
+                            shell_open(&gpath);
+                        }
+                    }
+                    CMD_OPEN_TEMPLATES => {
+                        if let Ok(st) = state.lock() {
+                            let pdir = st.data_dir.join("prompts");
+                            let _ = std::fs::create_dir_all(&pdir);
+                            let tpath = pdir.join("offline_templates.md");
+                            if !tpath.exists() {
+                                let _ = std::fs::write(&tpath, embedded::DEFAULT_TEMPLATES_MD);
+                            }
+                            shell_open(&tpath);
+                        }
+                    }
+                    CMD_RELOAD_CONFIG => {
+                        if let Ok(mut st) = state.lock() {
+                            let dir = st.data_dir.clone();
+                            if let Ok(new_cfg) = crate::win::load_merged_config(&dir) {
+                                st.config = new_cfg;
+                            }
+                            st.glossary = load_glossary(&dir);
+                            st.formatter = load_formatter(&dir);
+                            current_hud().show_status("Config & glossary reloaded", COLOR_EMERALD, -1.0);
+                            unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 1600, None); }
+                        }
+                    }
+                    CMD_COEXIST_TAKEOVER => {
+                        if let Ok(mut st) = state.lock() {
+                            let stopped = coexistence::stop_groq_whisper_and_wait(&st.logs, 3500);
+                            if stopped {
+                                st.paused = false;
+                                GlobalHotkeyHook::set_paused(false);
+                                current_hud().show_status("Took over Win+D from GroqWhisper", COLOR_EMERALD, -1.0);
+                            } else {
+                                current_hud().show_status("GroqWhisper still active", COLOR_AMBER, -1.0);
+                            }
+                            unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 2000, None); }
+                        }
+                    }
+                    CMD_COEXIST_CHECK => {
+                        let present = coexistence::is_groq_whisper_mutex_present();
+                        let msg = if present {
+                            "GroqWhisper is currently running on this PC."
+                        } else {
+                            "No sibling GroqWhisper daemon detected."
+                        };
+                        unsafe {
+                            MessageBoxW(
+                                hwnd,
+                                PCWSTR(wide_z(msg).as_ptr()),
+                                PCWSTR(wide_z("Daemon Coexistence").as_ptr()),
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        }
+                    }
+                    CMD_COEXIST_DETECT => {
+                        if let Ok(mut st) = state.lock() {
+                            st.config.coexistence.detect_groq_whisper = !st.config.coexistence.detect_groq_whisper;
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                        }
+                    }
+                    CMD_COEXIST_AUTOPAUSE => {
+                        if let Ok(mut st) = state.lock() {
+                            st.config.coexistence.auto_pause_on_conflict = !st.config.coexistence.auto_pause_on_conflict;
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                        }
+                    }
+                    CMD_COEXIST_AUTORESUME => {
+                        if let Ok(mut st) = state.lock() {
+                            st.config.coexistence.auto_resume_when_other_exits = !st.config.coexistence.auto_resume_when_other_exits;
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                        }
+                    }
+                    CMD_CONFLICT_ASK | CMD_CONFLICT_TAKEOVER | CMD_CONFLICT_STANDBY | CMD_CONFLICT_EXIT => {
+                        if let Ok(mut st) = state.lock() {
+                            st.config.coexistence.on_startup_conflict = match cmd {
+                                CMD_CONFLICT_TAKEOVER => "take_over",
+                                CMD_CONFLICT_STANDBY => "standby",
+                                CMD_CONFLICT_EXIT => "exit",
+                                _ => "ask",
+                            }
+                            .into();
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                        }
+                    }
                     CMD_STATS => {
                         if let Ok(st) = state.lock() {
                             let packs = st
@@ -546,15 +918,16 @@ unsafe extern "system" fn tray_wnd_proc(
                                 current_process_ram_mb(),
                             );
                             let msg = format!(
-                                "LocalWhisper v{} (100% Offline)\n\n\
-                                 External Network Egress: {} B sent\n\
-                                 Language Mode: {}\n\
-                                 Loaded Packs: {}\n\
-                                 Process RAM: {:.0} MB\n\
-                                 Last / Avg Latency: {} ms / {:.0} ms\n\
-                                 Today Clips / Words: {} / {}\n\
-                                 Avg RTF: {:.2}x\n\
-                                 Config Dir: {}",
+                                "LocalWhisper v{} (100% Offline)
+
+                                 External Network Egress: {} B sent
+                                 Language Mode: {}
+                                 Loaded Packs: {}
+                                 Process RAM: {:.0} MB
+                                 Last / Avg Latency: {} ms / {:.0} ms
+                                 Today Clips / Words: {} / {}
+                                 Avg RTF: {:.2}x
+                                 Data Dir: {}",
                                 embedded::APP_VERSION,
                                 snap.bytes_sent_external,
                                 snap.language_mode,
@@ -577,26 +950,70 @@ unsafe extern "system" fn tray_wnd_proc(
                             }
                         }
                     }
-                    CMD_COEXIST_CHECK => {
-                        let present = coexistence::is_groq_whisper_mutex_present();
-                        let msg = if present {
-                            "GroqWhisper is currently running on this PC."
-                        } else {
-                            "No sibling GroqWhisper daemon detected."
+                    CMD_DIAG_LAST_ERR => {
+                        if let Ok(st) = state.lock() {
+                            let msg = st
+                                .last_error
+                                .clone()
+                                .unwrap_or_else(|| "No errors recorded.".into());
+                            unsafe {
+                                MessageBoxW(
+                                    hwnd,
+                                    PCWSTR(wide_z(&msg).as_ptr()),
+                                    PCWSTR(wide_z("LocalWhisper · Last Error Details").as_ptr()),
+                                    MB_OK | MB_ICONWARNING,
+                                );
+                            }
+                        }
+                    }
+                    CMD_DIAG_VERIFY => {
+                        let msg = match embedded::verify_embedded_bundle() {
+                            Ok(res) => format!(
+                                "Embedded Model Bundle Verification
+
+All Valid: {}
+{}",
+                                res.all_valid,
+                                res.summary()
+                            ),
+                            Err(e) => format!("Verification failed: {e}"),
                         };
                         unsafe {
                             MessageBoxW(
                                 hwnd,
-                                PCWSTR(wide_z(msg).as_ptr()),
-                                PCWSTR(wide_z("Daemon Coexistence").as_ptr()),
+                                PCWSTR(wide_z(&msg).as_ptr()),
+                                PCWSTR(wide_z("LocalWhisper · Bundle Checksums").as_ptr()),
                                 MB_OK | MB_ICONINFORMATION,
                             );
+                        }
+                    }
+                    CMD_DIAG_OPEN_LOG => {
+                        if let Ok(st) = state.lock() {
+                            let lp = st.data_dir.join("daemon.log");
+                            if !lp.exists() {
+                                let _ = std::fs::write(&lp, "");
+                            }
+                            shell_open(&lp);
+                        }
+                    }
+                    CMD_DIAG_OPEN_DIR => {
+                        if let Ok(st) = state.lock() {
+                            shell_open(&st.data_dir);
+                        }
+                    }
+                    CMD_DIAG_CLEAR_LOGS => {
+                        if let Ok(st) = state.lock() {
+                            st.logs.purge_transient_logs();
+                            current_hud().show_status("Transient logs cleared", COLOR_EMERALD, -1.0);
+                            unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 1400, None); }
                         }
                     }
                     CMD_PAUSE => {
                         if let Ok(mut st) = state.lock() {
                             st.paused = !st.paused;
                             GlobalHotkeyHook::set_paused(st.paused);
+                            let warm = st.config.audio.always_warm_mic && !st.paused;
+                            let _ = st.recorder.set_keep_warm(warm);
                         }
                     }
                     CMD_EXIT => unsafe { PostQuitMessage(0) },
