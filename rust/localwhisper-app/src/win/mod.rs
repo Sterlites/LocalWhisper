@@ -341,9 +341,9 @@ pub fn start_recording_session(
     st.live_focus_lost = false;
 
     // Optional live streaming worker (preview or commit_type, auto-downgrading commit_type to preview in prompt mode)
-    let raw_live_mode = st.config.asr.live_mode.as_str();
+    let raw_live_mode = st.config.asr.live_mode.clone();
     let effective_live = if prompt_mode && raw_live_mode == "commit_type" {
-        "preview"
+        "preview".to_string()
     } else {
         raw_live_mode
     };
