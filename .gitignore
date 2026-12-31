@@ -1,20 +1,15 @@
-# Build outputs
 bin/
 obj/
-out/
-publish/
+_tmp/
+rust/target/
 *.user
 *.suo
-.vs/
-.vscode/
-
-# User-local runtime config & privacy logs (never commit)
 config.local.json
-*.log
+daemon.log
+perf.log
+debug.log
+prompt_mode.log
 last_capture.wav
-telemetry.dat
-*.tmp
-
-# Scratch / local builds
-_tmp/
-target/
+.bundle_sha256_cache.json
+LocalWhisper.exe
+LocalWhisper.exe.sha256

@@ -21,13 +21,34 @@ jobs:
       - name: Run offline unit tests & model manifest verification
         run: dotnet run --project src/LocalWhisper.Tests/LocalWhisper.Tests.csproj -c Release
 
-      - name: Static air-gap audit
+      - name: Static air-gap audit (.NET)
         run: |
           if grep -rnE --exclude-dir=bin --exclude-dir=obj "HttpClient|System\.Net|api\.groq|VpsTunnel|dpapi|gsk_" src/ | grep -v "BytesSentExternal"; then
-            echo "Unexpected network/cloud reference found!"
+            echo "Unexpected network/cloud reference found in src/!"
             exit 1
           fi
-          echo "Air-gap static audit passed."
+          echo "Air-gap static audit (.NET) passed."
+
+  test-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout LocalWhisper
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (>= 1.85 for edition 2024)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust workspace unit tests & embedded model SHA-256 verification
+        working-directory: rust
+        run: cargo test --workspace -- --nocapture
+
+      - name: Static air-gap audit (Rust source & Cargo manifests)
+        run: |
+          if grep -rnE --exclude-dir=target "std::net|TcpStream|UdpSocket|\breqwest\b|\bureq\b|hyper::|name = \"hyper\"|tokio::net|winhttp|wininet|api\.groq|gsk_" rust/ | grep -v "bytes_sent_external"; then
+            echo "Unexpected network/cloud symbol or crate found in rust/!"
+            exit 1
+          fi
+          echo "Air-gap static audit (Rust) passed."
 
   build-win-app:
     runs-on: windows-latest
@@ -62,3 +83,62 @@ jobs:
           Invoke-Expression $script
           powershell.exe -NoProfile -Command $script
 
+  build-rust-win:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout LocalWhisper
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build single-binary LocalWhisper.exe (static CRT, embedded models)
+        working-directory: rust
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc --bin LocalWhisper
+
+      - name: Verify zero non-OS DLL dependencies via dumpbin
+        shell: pwsh
+        run: |
+          $exe = "rust/target/x86_64-pc-windows-msvc/release/LocalWhisper.exe"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse | Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+
+          $out = & $dumpbin.FullName /dependents $exe
+          $out | ForEach-Object { Write-Host $_ }
+
+          $dlls = $out | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\.dll$' }
+          $allowed = @(
+            'KERNEL32.dll', 'USER32.dll', 'GDI32.dll', 'SHELL32.dll', 'ADVAPI32.dll',
+            'WINMM.dll', 'OLE32.dll', 'OLEAUT32.dll', 'COMCTL32.dll', 'PSAPI.dll',
+            'BCRYPT.dll', 'BCRYPTPRIMITIVES.dll', 'CRYPT32.dll', 'NTDLL.dll', 'USERENV.dll'
+          )
+          $forbidden = $dlls | Where-Object {
+            ($_ -match 'tinyasr|VCRUNTIME|MSVCP|UCRTBASE|api-ms-win-crt') -or
+            ($allowed -notcontains $_.ToUpperInvariant() -and $_ -notmatch '^api-ms-win-')
+          }
+          if ($forbidden) {
+            throw "Unexpected non-OS DLL dependency detected: $($forbidden -join ', ')"
+          }
+
+          $sizeMb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+          $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
+          "$hash  LocalWhisper.exe" | Set-Content -NoNewline -Encoding ASCII "rust/target/x86_64-pc-windows-msvc/release/LocalWhisper.exe.sha256"
+          Write-Host "Verified LocalWhisper.exe ($sizeMb MB, sha256=$hash) — zero non-OS DLL imports."
+
+      - name: Upload LocalWhisper.exe artifact for PR smoke testing
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalWhisper-win-x64-pr
+          path: |
+            rust/target/x86_64-pc-windows-msvc/release/LocalWhisper.exe
+            rust/target/x86_64-pc-windows-msvc/release/LocalWhisper.exe.sha256
+          retention-days: 14
