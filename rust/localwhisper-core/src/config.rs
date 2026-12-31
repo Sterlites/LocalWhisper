@@ -144,6 +144,10 @@ pub struct AppConfig {
     pub delivery: DeliveryConfig,
     pub coexistence: CoexistenceConfig,
     pub privacy: PrivacyConfig,
+    #[serde(default)]
+    pub hud_x: Option<i32>,
+    #[serde(default)]
+    pub hud_y: Option<i32>,
 }
 
 impl Default for AppConfig {
@@ -160,6 +164,8 @@ impl Default for AppConfig {
             delivery: DeliveryConfig::default(),
             coexistence: CoexistenceConfig::default(),
             privacy: PrivacyConfig::default(),
+            hud_x: None,
+            hud_y: None,
         }
     }
 }

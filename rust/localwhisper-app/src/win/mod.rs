@@ -2,6 +2,7 @@ pub mod audio;
 pub mod coexistence;
 pub mod delivery;
 pub mod hotkey;
+pub mod glass_menu;
 pub mod ui;
 
 use crate::embedded;
