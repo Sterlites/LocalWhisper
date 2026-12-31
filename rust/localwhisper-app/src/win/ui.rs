@@ -825,7 +825,7 @@ unsafe extern "system" fn tray_wnd_proc(
                             let _ = std::fs::create_dir_all(&pdir);
                             let tpath = pdir.join("offline_templates.md");
                             if !tpath.exists() {
-                                let _ = std::fs::write(&tpath, embedded::DEFAULT_TEMPLATES_MD);
+                                let _ = std::fs::write(&tpath, embedded::DEFAULT_OFFLINE_TEMPLATES_MD);
                             }
                             shell_open(&tpath);
                         }
@@ -833,9 +833,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     CMD_RELOAD_CONFIG => {
                         if let Ok(mut st) = state.lock() {
                             let dir = st.data_dir.clone();
-                            if let Ok(new_cfg) = crate::win::load_merged_config(&dir) {
-                                st.config = new_cfg;
-                            }
+                            st.config = crate::win::load_config(&dir);
                             st.glossary = load_glossary(&dir);
                             st.formatter = load_formatter(&dir);
                             current_hud().show_status("Config & glossary reloaded", COLOR_EMERALD, -1.0);

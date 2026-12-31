@@ -5,7 +5,7 @@ pub mod hotkey;
 pub mod ui;
 
 use crate::embedded;
-use crate::tinyasr_ffi::{StaticStreamingSession, StaticTinyAsrPack, StaticTinyLid};
+use crate::tinyasr_ffi::{StaticTinyAsrPack, StaticTinyLid};
 use localwhisper_core::coexistence::{
     ConflictAction, ConflictChoice, ConflictEvaluationInput, ConflictStateMachine,
 };
@@ -339,11 +339,11 @@ pub fn start_recording_session(
             } else {
                 &eng.en_pack
             };
-            let ctx_phrases = st.glossary.build_context_phrases();
+            let ctx_phrases = st.glossary.build_context_phrases_block();
             match pack.new_streaming_session(
                 live_lang,
                 st.config.asr.beam_size,
-                st.config.asr.live_low_cpu,
+                true,
                 &ctx_phrases,
                 st.config.asr.context_bias_score,
             ) {
@@ -377,16 +377,23 @@ pub fn start_recording_session(
                                 let upd = sess.push(&buf);
                                 buf.clear();
 
+                                let raw_disp = if upd.partial_text.is_empty() {
+                                    upd.full_committed_text.clone()
+                                } else if upd.full_committed_text.is_empty() {
+                                    upd.partial_text.clone()
+                                } else {
+                                    format!("{} {}", upd.full_committed_text, upd.partial_text)
+                                };
                                 let display = format_live_segment(
-                                    &upd.display_text,
+                                    &raw_disp,
                                     &glossary_copy,
                                     &hindi_script,
                                 );
                                 if !display.is_empty() {
-                                    hud_copy.set_caption(&display);
+                                    hud_copy.update_caption(&display);
                                 }
 
-                                if is_commit_type && !upd.newly_committed_delta.is_empty() && !focus_lost {
+                                if is_commit_type && !upd.newly_committed_text.is_empty() && !focus_lost {
                                     let fg = unsafe {
                                         windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
                                     };
@@ -397,7 +404,7 @@ pub fn start_recording_session(
                                         }
                                     } else {
                                         let delta = format_live_segment(
-                                            &upd.newly_committed_delta,
+                                            &upd.newly_committed_text,
                                             &glossary_copy,
                                             &hindi_script,
                                         );
