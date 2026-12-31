@@ -16,7 +16,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint,
-    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, DT_LEFT, DT_SINGLELINE,
+    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_LEFT, DT_SINGLELINE,
     DT_VCENTER, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -29,10 +29,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
     KillTimer, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
-    IDI_APPLICATION, IDNO, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNOCANCEL,
+    GetClientRect, IDI_APPLICATION, IDNO, IDYES, MA_NOACTIVATE, MB_ICONINFORMATION,
+    MB_ICONWARNING, MB_OK, MB_YESNOCANCEL,
     MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SW_HIDE,
     SW_SHOWNORMAL, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WM_DESTROY, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -90,6 +92,7 @@ const CMD_CONFLICT_TAKEOVER: usize = 1047;
 const CMD_CONFLICT_STANDBY: usize = 1048;
 const CMD_CONFLICT_EXIT: usize = 1049;
 const CMD_PAUSE: usize = 1050;
+const CMD_PIN_HUD: usize = 1051;
 const CMD_OPEN_CONFIG: usize = 1060;
 const CMD_OPEN_GLOSSARY: usize = 1061;
 const CMD_OPEN_TEMPLATES: usize = 1062;
@@ -114,8 +117,10 @@ struct HudVisualState {
 
 static HUD_VISUAL: Mutex<Option<HudVisualState>> = Mutex::new(None);
 static TRAY_STATE: Mutex<Option<Arc<Mutex<AppState>>>> = Mutex::new(None);
+static TRAY_HWND_GLOBAL: Mutex<isize> = Mutex::new(0);
 static HUD_HWND_GLOBAL: Mutex<isize> = Mutex::new(0);
 static CAP_HWND_GLOBAL: Mutex<isize> = Mutex::new(0);
+static HUD_PINNED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 pub struct HudController {
@@ -237,7 +242,7 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
     .unwrap_or_default();
 
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let pill_w = 540;
+    let pill_w = 600;
     let pill_h = 44;
     let hud_hwnd = unsafe {
         CreateWindowExW(
@@ -277,6 +282,9 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
     }
     .unwrap_or_default();
 
+    if let Ok(mut g) = TRAY_HWND_GLOBAL.lock() {
+        *g = tray_hwnd.0 as isize;
+    }
     if let Ok(mut g) = HUD_HWND_GLOBAL.lock() {
         *g = hud_hwnd.0 as isize;
     }
@@ -369,7 +377,6 @@ fn show_tray_context_menu(hwnd: HWND) {
     let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) else {
         return;
     };
-    let Ok(st) = state.lock() else { return };
 
     let flag = |checked: bool| {
         if checked {
@@ -379,8 +386,12 @@ fn show_tray_context_menu(hwnd: HWND) {
         }
     };
 
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
+    // Build menu while briefly holding state lock, then DROP the lock BEFORE TrackPopupMenu
+    // so WM_TIMER / WM_COMMAND dispatched inside TrackPopupMenu's modal loop never deadlock.
+    let menu = {
+        let Ok(st) = state.lock() else { return };
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
 
         // Header
         let hdr = format!("LocalWhisper v{} (Offline Tier 0)", embedded::APP_VERSION);
@@ -520,14 +531,21 @@ fn show_tray_context_menu(hwnd: HWND) {
         }
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let pinned = HUD_PINNED.load(Ordering::Relaxed);
+        let _ = AppendMenuW(menu, flag(pinned), CMD_PIN_HUD, PCWSTR(wide_z("Pin Top HUD Bar (Always Visible)").as_ptr()));
         let pause_lbl = if st.paused { "Resume Hotkeys" } else { "Pause Hotkeys" };
         let _ = AppendMenuW(menu, flag(st.paused), CMD_PAUSE, PCWSTR(wide_z(pause_lbl).as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(wide_z("Exit").as_ptr()));
+            menu
+        }
+    }; // <--- MutexGuard dropped here before modal TrackPopupMenu!
 
+    unsafe {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
         let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
     }
 }
@@ -629,7 +647,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
             } else if tid == TIMER_HIDE_HUD {
                 unsafe { let _ = KillTimer(hwnd, TIMER_HIDE_HUD); }
-                current_hud().hide_all();
+                if HUD_PINNED.load(Ordering::Relaxed) {
+                    current_hud().hide_caption();
+                    current_hud().show_status("LocalWhisper Ready  (Win+D)", COLOR_EMERALD, -1.0);
+                } else {
+                    current_hud().hide_all();
+                }
             } else if tid == TIMER_COEXIST {
                 if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
                     if let Ok(mut st) = state.lock() {
@@ -937,6 +960,7 @@ unsafe extern "system" fn tray_wnd_proc(
                                 snap.avg_rtf,
                                 st.data_dir.display()
                             );
+                            drop(st);
                             unsafe {
                                 MessageBoxW(
                                     hwnd,
@@ -948,19 +972,18 @@ unsafe extern "system" fn tray_wnd_proc(
                         }
                     }
                     CMD_DIAG_LAST_ERR => {
-                        if let Ok(st) = state.lock() {
-                            let msg = st
-                                .last_error
-                                .clone()
-                                .unwrap_or_else(|| "No errors recorded.".into());
-                            unsafe {
-                                MessageBoxW(
-                                    hwnd,
-                                    PCWSTR(wide_z(&msg).as_ptr()),
-                                    PCWSTR(wide_z("LocalWhisper · Last Error Details").as_ptr()),
-                                    MB_OK | MB_ICONWARNING,
-                                );
-                            }
+                        let msg = state
+                            .lock()
+                            .ok()
+                            .and_then(|st| st.last_error.clone())
+                            .unwrap_or_else(|| "No errors recorded.".into());
+                        unsafe {
+                            MessageBoxW(
+                                hwnd,
+                                PCWSTR(wide_z(&msg).as_ptr()),
+                                PCWSTR(wide_z("LocalWhisper · Last Error Details").as_ptr()),
+                                MB_OK | MB_ICONWARNING,
+                            );
                         }
                     }
                     CMD_DIAG_VERIFY => {
@@ -1005,6 +1028,18 @@ All Valid: {}
                             unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 1400, None); }
                         }
                     }
+                    CMD_PIN_HUD => {
+                        let next = !HUD_PINNED.load(Ordering::Relaxed);
+                        HUD_PINNED.store(next, Ordering::Relaxed);
+                        if next {
+                            current_hud().show_status("LocalWhisper Ready  (Win+D)", COLOR_EMERALD, -1.0);
+                        } else {
+                            let is_rec = state.lock().map(|s| s.recording).unwrap_or(false);
+                            if !is_rec {
+                                current_hud().hide_all();
+                            }
+                        }
+                    }
                     CMD_PAUSE => {
                         if let Ok(mut st) = state.lock() {
                             st.paused = !st.paused;
@@ -1028,68 +1063,195 @@ All Valid: {}
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+fn hud_button_rects(rc: RECT) -> (RECT, RECT, RECT) {
+    let top = rc.top + 8;
+    let bottom = rc.bottom - 8;
+    let menu_btn = RECT { left: rc.right - 56, top, right: rc.right - 10, bottom };
+    let script_btn = RECT { left: rc.right - 110, top, right: rc.right - 62, bottom };
+    let lang_btn = RECT { left: rc.right - 192, top, right: rc.right - 116, bottom };
+    (lang_btn, script_btn, menu_btn)
+}
+
+fn pt_in_rect(x: i32, y: i32, r: RECT) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+fn current_hud_badges() -> (&'static str, &'static str) {
+    let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) else {
+        return ("Hinglish", "Lat");
+    };
+    let Ok(st) = state.lock() else {
+        return ("Hinglish", "Lat");
+    };
+    let lang = match st.config.language_mode.as_str() {
+        "en" => "EN",
+        "hi" => "HI",
+        "auto_utterance" => "Auto",
+        _ => "Hinglish",
+    };
+    let script = if st.config.hindi_script == "devanagari" {
+        "Deva"
+    } else {
+        "Lat"
+    };
+    (lang, script)
+}
+
 unsafe extern "system" fn hud_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_PAINT {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-        let rc = ps.rcPaint;
+    let cap_raw = CAP_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
+    let is_caption_win = hwnd.0 as isize == cap_raw && cap_raw != 0;
 
-        let (text, accent, meter) = HUD_VISUAL
-            .lock()
-            .ok()
-            .and_then(|g| {
-                g.as_ref()
-                    .map(|v| (v.text.clone(), v.accent_bgr, v.meter))
-            })
-            .unwrap_or_else(|| ("LocalWhisper Ready".into(), COLOR_EMERALD, -1.0));
-
-        unsafe {
-            let bg_brush = CreateSolidBrush(COLORREF(0x001C1614)); // RGB(20, 22, 28)
-            let border_pen = CreatePen(PS_SOLID, 2, COLORREF(accent));
-            let old_b = SelectObject(hdc, bg_brush);
-            let old_p = SelectObject(hdc, border_pen);
-            let _ = RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 20, 20);
-
-            let dot_brush = CreateSolidBrush(COLORREF(accent));
-            let _ = SelectObject(hdc, dot_brush);
-            let cy = (rc.top + rc.bottom) / 2;
-            let _ = Ellipse(hdc, 14, cy - 5, 24, cy + 5);
-
-            // 5-bar waveform meter when active
-            if meter >= 0.0 {
-                let weights = [0.45f32, 0.85, 1.0, 0.75, 0.40];
-                let mx = rc.right - 140;
-                for (i, w) in weights.iter().enumerate() {
-                    let h = ((4.0 + meter * w * 14.0).round() as i32).max(4);
-                    let x = mx + (i as i32) * 6;
-                    let _ = RoundRect(hdc, x, cy - h / 2, x + 3, cy + h / 2, 2, 2);
-                }
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_RBUTTONUP if !is_caption_win => {
+            let tray_raw = TRAY_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
+            if tray_raw != 0 {
+                show_tray_context_menu(HWND(tray_raw as *mut core::ffi::c_void));
             }
-
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(0x00FAF5F2));
-            let mut trc = RECT {
-                left: 32,
-                top: rc.top,
-                right: rc.right - 16,
-                bottom: rc.bottom,
-            };
-            let mut wide = wide_z(&text);
-            DrawTextW(hdc, &mut wide, &mut trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-            SelectObject(hdc, old_b);
-            SelectObject(hdc, old_p);
-            let _ = DeleteObject(dot_brush);
-            let _ = DeleteObject(border_pen);
-            let _ = DeleteObject(bg_brush);
-            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
         }
-        return LRESULT(0);
+        WM_LBUTTONUP if !is_caption_win => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            unsafe { let _ = GetClientRect(hwnd, &mut rc); }
+            let (lang_btn, script_btn, menu_btn) = hud_button_rects(rc);
+
+            if pt_in_rect(x, y, menu_btn) {
+                let tray_raw = TRAY_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
+                if tray_raw != 0 {
+                    show_tray_context_menu(HWND(tray_raw as *mut core::ffi::c_void));
+                }
+            } else if pt_in_rect(x, y, lang_btn) {
+                if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
+                    if let Ok(mut st) = state.lock() {
+                        st.config.language_mode = match st.config.language_mode.as_str() {
+                            "hinglish_auto" => "en",
+                            "en" => "hi",
+                            "hi" => "auto_utterance",
+                            _ => "hinglish_auto",
+                        }
+                        .into();
+                        let dir = st.data_dir.clone();
+                        save_config_local(&mut st.config, &dir);
+                    }
+                }
+                unsafe { let _ = InvalidateRect(hwnd, None, true); }
+            } else if pt_in_rect(x, y, script_btn) {
+                if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
+                    if let Ok(mut st) = state.lock() {
+                        st.config.hindi_script = if st.config.hindi_script == "devanagari" {
+                            "latin"
+                        } else {
+                            "devanagari"
+                        }
+                        .into();
+                        let dir = st.data_dir.clone();
+                        save_config_local(&mut st.config, &dir);
+                    }
+                }
+                unsafe { let _ = InvalidateRect(hwnd, None, true); }
+            }
+            return LRESULT(0);
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let mut rc = RECT::default();
+            unsafe { let _ = GetClientRect(hwnd, &mut rc); }
+
+            let (text, accent, meter, caption) = HUD_VISUAL
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.as_ref()
+                        .map(|v| (v.text.clone(), v.accent_bgr, v.meter, v.caption.clone()))
+                })
+                .unwrap_or_else(|| ("LocalWhisper Ready".into(), COLOR_EMERALD, -1.0, String::new()));
+
+            unsafe {
+                let bg_brush = CreateSolidBrush(COLORREF(0x001C1614)); // RGB(20, 22, 28)
+                let border_pen = CreatePen(PS_SOLID, 2, COLORREF(accent));
+                let old_b = SelectObject(hdc, bg_brush);
+                let old_p = SelectObject(hdc, border_pen);
+                let _ = RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 20, 20);
+
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, COLORREF(0x00FAF5F2));
+
+                if is_caption_win {
+                    let mut trc = RECT {
+                        left: 16,
+                        top: rc.top + 4,
+                        right: rc.right - 16,
+                        bottom: rc.bottom - 4,
+                    };
+                    let mut wide = wide_z(&caption);
+                    DrawTextW(hdc, &mut wide, &mut trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                } else {
+                    let dot_brush = CreateSolidBrush(COLORREF(accent));
+                    let _ = SelectObject(hdc, dot_brush);
+                    let cy = (rc.top + rc.bottom) / 2;
+                    let _ = Ellipse(hdc, 14, cy - 5, 24, cy + 5);
+
+                    // 5-bar waveform meter placed left of the quick-control pills
+                    if meter >= 0.0 {
+                        let weights = [0.45f32, 0.85, 1.0, 0.75, 0.40];
+                        let mx = rc.right - 236;
+                        for (i, w) in weights.iter().enumerate() {
+                            let h = ((4.0 + meter * w * 14.0).round() as i32).max(4);
+                            let x = mx + (i as i32) * 6;
+                            let _ = RoundRect(hdc, x, cy - h / 2, x + 3, cy + h / 2, 2, 2);
+                        }
+                    }
+
+                    // Status text
+                    let mut trc = RECT {
+                        left: 32,
+                        top: rc.top,
+                        right: rc.right - 246,
+                        bottom: rc.bottom,
+                    };
+                    let mut wide = wide_z(&text);
+                    DrawTextW(hdc, &mut wide, &mut trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+                    // Clickable quick-control pill buttons on the right of the HUD
+                    let (lang_lbl, script_lbl) = current_hud_badges();
+                    let (mut lang_rc, mut script_rc, mut menu_rc) = hud_button_rects(rc);
+                    let btn_brush = CreateSolidBrush(COLORREF(0x002E2622));
+                    let btn_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00584C46));
+                    let _ = SelectObject(hdc, btn_brush);
+                    let _ = SelectObject(hdc, btn_pen);
+
+                    for (r, lbl) in [
+                        (&mut lang_rc, lang_lbl),
+                        (&mut script_rc, script_lbl),
+                        (&mut menu_rc, "Menu"),
+                    ] {
+                        let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, 10, 10);
+                        let mut bw = wide_z(lbl);
+                        DrawTextW(hdc, &mut bw, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    }
+
+                    let _ = DeleteObject(btn_pen);
+                    let _ = DeleteObject(btn_brush);
+                    let _ = DeleteObject(dot_brush);
+                }
+
+                SelectObject(hdc, old_b);
+                SelectObject(hdc, old_p);
+                let _ = DeleteObject(border_pen);
+                let _ = DeleteObject(bg_brush);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            return LRESULT(0);
+        }
+        _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
