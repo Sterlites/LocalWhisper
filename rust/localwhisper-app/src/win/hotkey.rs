@@ -1,5 +1,5 @@
 use localwhisper_core::hotkey::HotkeySpec;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -18,7 +18,7 @@ pub const WM_LW_HOTKEY_CANCEL: u32 = WM_APP + 12;
 static HOOK_PAUSED: AtomicBool = AtomicBool::new(false);
 static HOOK_RECORDING: AtomicBool = AtomicBool::new(false);
 static SUPPRESS_WIN_RELEASE: AtomicBool = AtomicBool::new(false);
-static TARGET_HWND_RAW: AtomicU32 = AtomicU32::new(0);
+static TARGET_HWND_RAW: AtomicUsize = AtomicUsize::new(0);
 
 static SPECS: Mutex<Option<(HotkeySpec, HotkeySpec)>> = Mutex::new(None);
 
@@ -28,7 +28,7 @@ pub struct GlobalHotkeyHook {
 
 impl GlobalHotkeyHook {
     pub fn install(target_hwnd: HWND, normal: HotkeySpec, prompt: HotkeySpec) -> Option<Self> {
-        TARGET_HWND_RAW.store(target_hwnd.0 as u32, Ordering::SeqCst);
+        TARGET_HWND_RAW.store(target_hwnd.0 as usize, Ordering::SeqCst);
         if let Ok(mut guard) = SPECS.lock() {
             *guard = Some((normal, prompt));
         }

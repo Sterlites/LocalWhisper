@@ -106,12 +106,21 @@ fn probe_open_16k_mono(dev_id: u32) -> bool {
     }
 }
 
+pub struct CaptureResult {
+    pub pcm: Vec<f32>,
+    pub audio_sec: f64,
+    pub raw_peak_db: f64,
+    pub applied_gain: f32,
+    pub preroll_ms: usize,
+}
+
 struct SharedCapture {
     recording: bool,
     keep_warm: bool,
     preroll: Vec<u8>,
     preroll_pos: usize,
     preroll_len: usize,
+    last_preroll_ms: usize,
     recorded_bytes: Vec<u8>,
     audio_level: f32,
     live_tx: Option<Sender<Vec<f32>>>,
@@ -130,6 +139,7 @@ pub struct WaveRecorder {
     shared: Arc<Mutex<SharedCapture>>,
     active: Option<CaptureThreadState>,
     keep_warm: bool,
+    device_name: String,
 }
 
 unsafe impl Send for WaveRecorder {}
@@ -145,13 +155,19 @@ impl WaveRecorder {
                 preroll: vec![0u8; preroll_bytes],
                 preroll_pos: 0,
                 preroll_len: 0,
+                last_preroll_ms: 0,
                 recorded_bytes: Vec::with_capacity(65536),
                 audio_level: 0.0,
                 live_tx: None,
             })),
             active: None,
             keep_warm: false,
+            device_name: String::new(),
         }
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.device_name
     }
 
     pub fn audio_level(&self) -> f32 {
@@ -190,6 +206,9 @@ impl WaveRecorder {
                     pre.extend_from_slice(&s.preroll[..s.preroll_len - first]);
                 }
                 s.recorded_bytes.extend_from_slice(&pre);
+                s.last_preroll_ms = s.preroll_len / 32;
+            } else {
+                s.last_preroll_ms = 0;
             }
             s.live_tx = live_tx;
             s.recording = true;
@@ -197,32 +216,46 @@ impl WaveRecorder {
         Ok(())
     }
 
-    pub fn stop_recording(&mut self, save_last_wav: bool, data_dir: &Path) -> Vec<f32> {
+    pub fn stop_recording(&mut self, save_last_wav: bool, data_dir: &Path) -> CaptureResult {
         // Flush trailing 20ms buffers (matches WaveRecorder.cs Thread.Sleep(65))
         thread::sleep(Duration::from_millis(65));
         if !self.keep_warm {
             self.close_device();
         }
-        let raw_bytes = if let Ok(mut s) = self.shared.lock() {
+        let (raw_bytes, preroll_ms) = if let Ok(mut s) = self.shared.lock() {
             s.recording = false;
             s.live_tx = None;
             s.preroll_len = 0;
             s.preroll_pos = 0;
             s.audio_level = 0.0;
-            std::mem::take(&mut s.recorded_bytes)
+            let pr = s.last_preroll_ms;
+            (std::mem::take(&mut s.recorded_bytes), pr)
         } else {
-            Vec::new()
+            (Vec::new(), 0)
         };
 
         if raw_bytes.len() < 640 {
-            return Vec::new();
+            return CaptureResult {
+                pcm: Vec::new(),
+                audio_sec: 0.0,
+                raw_peak_db: -96.0,
+                applied_gain: 1.0,
+                preroll_ms,
+            };
         }
 
-        let pcm = condition_audio(&raw_bytes);
+        let (pcm, raw_peak_db, applied_gain) = condition_audio(&raw_bytes);
+        let audio_sec = pcm.len() as f64 / SAMPLE_RATE as f64;
         if save_last_wav && !pcm.is_empty() {
             let _ = write_wav_16k_mono(&data_dir.join("last_capture.wav"), &pcm);
         }
-        pcm
+        CaptureResult {
+            pcm,
+            audio_sec,
+            raw_peak_db,
+            applied_gain,
+            preroll_ms,
+        }
     }
 
     pub fn cancel_recording(&mut self) {
@@ -249,8 +282,9 @@ impl WaveRecorder {
     }
 
     fn open_device(&mut self) -> Result<(), String> {
-        let (dev_id, _name) =
+        let (dev_id, name) =
             select_best_hardware_mic().ok_or_else(|| "No hardware microphone found".to_string())?;
+        self.device_name = name;
         let fmt = format_16k_mono();
         let wait_event = unsafe { CreateEventW(None, false, false, None) }
             .map_err(|e| format!("CreateEventW failed: {e}"))?;
@@ -450,7 +484,7 @@ fn process_chunk(data: &[u8], shared: &Arc<Mutex<SharedCapture>>) {
 /// Exact parity with C# WaveRecorder.ConditionAudio:
 /// 1st-order ~80Hz HPF (alpha = 0.969), peak-based gain normalization (only when 0.008 < peak < 0.85,
 /// capped at 6x), soft-limiter ONLY above |0.92|, and 80-sample fade-in/fade-out.
-fn condition_audio(pcm_bytes: &[u8]) -> Vec<f32> {
+fn condition_audio(pcm_bytes: &[u8]) -> (Vec<f32>, f64, f32) {
     let n = pcm_bytes.len() / 2;
     let mut samples = vec![0.0f32; n];
     const HP_ALPHA: f32 = 0.969;
@@ -470,6 +504,7 @@ fn condition_audio(pcm_bytes: &[u8]) -> Vec<f32> {
         }
     }
 
+    let raw_peak_db = if peak > 1e-6 { 20.0 * (peak as f64).log10() } else { -96.0 };
     let gain = if peak > 0.008 && peak < 0.85 {
         (0.85 / peak).min(6.0)
     } else {
@@ -493,7 +528,7 @@ fn condition_audio(pcm_bytes: &[u8]) -> Vec<f32> {
         }
         samples[i] = v;
     }
-    samples
+    (samples, raw_peak_db, gain)
 }
 
 fn write_wav_16k_mono(path: &Path, pcm: &[f32]) -> std::io::Result<()> {

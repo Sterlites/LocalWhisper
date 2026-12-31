@@ -2,6 +2,10 @@ use std::env;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=LOCALWHISPER_VERSION");
+    println!("cargo:rerun-if-env-changed=LOCALWHISPER_BUILD_NUMBER");
+    println!("cargo:rerun-if-env-changed=LOCALWHISPER_BUILD_SHA");
+    println!("cargo:rerun-if-env-changed=GITHUB_RUN_NUMBER");
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
     println!("cargo:rerun-if-changed=../../models/manifest.json");
     println!("cargo:rerun-if-changed=../../config.json");
     println!("cargo:rerun-if-changed=../../glossary.txt");
@@ -12,14 +16,32 @@ fn main() {
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     let clean_ver = version.trim().trim_start_matches('v').to_string();
+
+    let build_num = env::var("LOCALWHISPER_BUILD_NUMBER")
+        .ok()
+        .or_else(|| env::var("GITHUB_RUN_NUMBER").ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "0".to_string());
+
+    let raw_sha = env::var("LOCALWHISPER_BUILD_SHA")
+        .ok()
+        .or_else(|| env::var("GITHUB_SHA").ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "local".to_string());
+    let short_sha: String = raw_sha.chars().take(7).collect();
+
     println!("cargo:rustc-env=LOCALWHISPER_VERSION={clean_ver}");
+    println!("cargo:rustc-env=LOCALWHISPER_BUILD_NUMBER={build_num}");
+    println!("cargo:rustc-env=LOCALWHISPER_BUILD_SHA={short_sha}");
 
     #[cfg(target_os = "windows")]
-    embed_windows_resources(&clean_ver);
+    embed_windows_resources(&clean_ver, &build_num, &short_sha);
 }
 
 #[cfg(target_os = "windows")]
-fn embed_windows_resources(version: &str) {
+fn embed_windows_resources(version: &str, build_num: &str, short_sha: &str) {
     use std::fs;
     use std::path::PathBuf;
 
@@ -34,16 +56,18 @@ fn embed_windows_resources(version: &str) {
     res.set("FileDescription", "LocalWhisper — 100% Offline Voice Dictation");
     res.set("CompanyName", "Sterlites.com");
     res.set("LegalCopyright", "Apache License 2.0");
-    res.set("ProductVersion", version);
-    res.set("FileVersion", version);
+    let full_ver = format!("{version}+build.{build_num}.{short_sha}");
+    res.set("ProductVersion", &full_ver);
+    res.set("FileVersion", &format!("{version}.{build_num}"));
 
-    // Parse X.Y.Z into u64 PE version number (major<<48 | minor<<32 | patch<<16)
+    // Parse X.Y.Z + build_num into u64 PE version number (major<<48 | minor<<32 | patch<<16 | build)
     let parts: Vec<u64> = version
         .split('.')
         .filter_map(|p| p.split('-').next()?.parse::<u64>().ok())
         .collect();
+    let bnum = build_num.parse::<u64>().unwrap_or(0) & 0xFFFF;
     if parts.len() >= 3 {
-        let packed = (parts[0] << 48) | (parts[1] << 32) | (parts[2] << 16);
+        let packed = (parts[0] << 48) | (parts[1] << 32) | (parts[2] << 16) | bnum;
         res.set_version_info(winres::VersionInfo::FILEVERSION, packed);
         res.set_version_info(winres::VersionInfo::PRODUCTVERSION, packed);
     }

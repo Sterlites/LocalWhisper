@@ -10,30 +10,39 @@ use localwhisper_core::coexistence::{
     ConflictAction, ConflictChoice, ConflictEvaluationInput, ConflictStateMachine,
 };
 use localwhisper_core::hotkey::HotkeySpec;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint,
-    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, DT_LEFT, DT_SINGLELINE,
-    DT_VCENTER, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    BeginPaint, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse,
+    EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode,
+    SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
+    FW_NORMAL, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    KillTimer, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
-    IDI_APPLICATION, IDNO, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNOCANCEL,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SW_HIDE,
-    SW_SHOWNORMAL, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect,
+    IsWindowVisible, KillTimer, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_DBLCLKS, CW_USEDEFAULT, HICON, HWND_TOPMOST, ICONINFO, IDI_APPLICATION,
+    IDNO, IDYES, LWA_ALPHA, MA_NOACTIVATE, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    MB_YESNOCANCEL, MSG, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL,
+    SW_SHOWNOACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 pub const COLOR_EMERALD: u32 = 0x0081B910; // RGB(16, 185, 129) in BGR
@@ -49,57 +58,58 @@ const TIMER_COEXIST: usize = 2;
 const TIMER_HIDE_HUD: usize = 3;
 
 // Tray menu command IDs
-const CMD_DICTATE_NORMAL: usize = 1000;
-const CMD_DICTATE_PROMPT: usize = 999;
-const CMD_LANG_HINGLISH: usize = 1001;
-const CMD_LANG_EN: usize = 1002;
-const CMD_LANG_HI: usize = 1003;
-const CMD_LANG_AUTO: usize = 1004;
-const CMD_SCRIPT_DEV: usize = 1010;
-const CMD_SCRIPT_LATIN: usize = 1011;
-const CMD_LIVE_OFF: usize = 1020;
-const CMD_LIVE_PREVIEW: usize = 1021;
-const CMD_LIVE_COMMIT: usize = 1022;
-const CMD_LIVE_LANG_AUTO: usize = 1025;
-const CMD_LIVE_LANG_EN: usize = 1026;
-const CMD_LIVE_LANG_HI: usize = 1027;
-const CMD_COPY_LAST_OUT: usize = 1028;
-const CMD_COPY_LAST_RAW: usize = 1029;
-const CMD_TOGGLE_WARM_MIC: usize = 1030;
-const CMD_TOGGLE_GHOST_PASTE: usize = 1031;
-const CMD_TOGGLE_SAVE_WAV: usize = 1032;
-const CMD_TOGGLE_HALLUC: usize = 1033;
-const CMD_TOGGLE_PROMPT_TMPL: usize = 1034;
-const CMD_TOGGLE_SAVE_WINV: usize = 1035;
-const CMD_TOGGLE_WARM_BOTH: usize = 1036;
-const CMD_BEAM_BASE: usize = 1100;   // 1101..=1104
-const CMD_THREAD_BASE: usize = 1110; // 1111..=1118
-const CMD_PAD_100: usize = 1121;
-const CMD_PAD_200: usize = 1122;
-const CMD_PAD_250: usize = 1123;
-const CMD_PAD_400: usize = 1124;
-const CMD_PAD_600: usize = 1125;
-const CMD_STATS: usize = 1040;
-const CMD_COEXIST_CHECK: usize = 1041;
-const CMD_COEXIST_TAKEOVER: usize = 1042;
-const CMD_COEXIST_DETECT: usize = 1043;
-const CMD_COEXIST_AUTOPAUSE: usize = 1044;
-const CMD_COEXIST_AUTORESUME: usize = 1045;
-const CMD_CONFLICT_ASK: usize = 1046;
-const CMD_CONFLICT_TAKEOVER: usize = 1047;
-const CMD_CONFLICT_STANDBY: usize = 1048;
-const CMD_CONFLICT_EXIT: usize = 1049;
-const CMD_PAUSE: usize = 1050;
-const CMD_OPEN_CONFIG: usize = 1060;
-const CMD_OPEN_GLOSSARY: usize = 1061;
-const CMD_OPEN_TEMPLATES: usize = 1062;
-const CMD_RELOAD_CONFIG: usize = 1063;
-const CMD_DIAG_LAST_ERR: usize = 1070;
-const CMD_DIAG_VERIFY: usize = 1071;
-const CMD_DIAG_OPEN_LOG: usize = 1072;
-const CMD_DIAG_OPEN_DIR: usize = 1073;
-const CMD_DIAG_CLEAR_LOGS: usize = 1074;
-const CMD_EXIT: usize = 1099;
+pub(crate) const CMD_DICTATE_NORMAL: usize = 1000;
+pub(crate) const CMD_DICTATE_PROMPT: usize = 999;
+pub(crate) const CMD_LANG_HINGLISH: usize = 1001;
+pub(crate) const CMD_LANG_EN: usize = 1002;
+pub(crate) const CMD_LANG_HI: usize = 1003;
+pub(crate) const CMD_LANG_AUTO: usize = 1004;
+pub(crate) const CMD_SCRIPT_DEV: usize = 1010;
+pub(crate) const CMD_SCRIPT_LATIN: usize = 1011;
+pub(crate) const CMD_LIVE_OFF: usize = 1020;
+pub(crate) const CMD_LIVE_PREVIEW: usize = 1021;
+pub(crate) const CMD_LIVE_COMMIT: usize = 1022;
+pub(crate) const CMD_LIVE_LANG_AUTO: usize = 1025;
+pub(crate) const CMD_LIVE_LANG_EN: usize = 1026;
+pub(crate) const CMD_LIVE_LANG_HI: usize = 1027;
+pub(crate) const CMD_COPY_LAST_OUT: usize = 1028;
+pub(crate) const CMD_COPY_LAST_RAW: usize = 1029;
+pub(crate) const CMD_TOGGLE_WARM_MIC: usize = 1030;
+pub(crate) const CMD_TOGGLE_GHOST_PASTE: usize = 1031;
+pub(crate) const CMD_TOGGLE_SAVE_WAV: usize = 1032;
+pub(crate) const CMD_TOGGLE_HALLUC: usize = 1033;
+pub(crate) const CMD_TOGGLE_PROMPT_TMPL: usize = 1034;
+pub(crate) const CMD_TOGGLE_SAVE_WINV: usize = 1035;
+pub(crate) const CMD_TOGGLE_WARM_BOTH: usize = 1036;
+pub(crate) const CMD_BEAM_BASE: usize = 1100;   // 1101..=1104
+pub(crate) const CMD_THREAD_BASE: usize = 1110; // 1111..=1118
+pub(crate) const CMD_PAD_100: usize = 1121;
+pub(crate) const CMD_PAD_200: usize = 1122;
+pub(crate) const CMD_PAD_250: usize = 1123;
+pub(crate) const CMD_PAD_400: usize = 1124;
+pub(crate) const CMD_PAD_600: usize = 1125;
+pub(crate) const CMD_STATS: usize = 1040;
+pub(crate) const CMD_COEXIST_CHECK: usize = 1041;
+pub(crate) const CMD_COEXIST_TAKEOVER: usize = 1042;
+pub(crate) const CMD_COEXIST_DETECT: usize = 1043;
+pub(crate) const CMD_COEXIST_AUTOPAUSE: usize = 1044;
+pub(crate) const CMD_COEXIST_AUTORESUME: usize = 1045;
+pub(crate) const CMD_CONFLICT_ASK: usize = 1046;
+pub(crate) const CMD_CONFLICT_TAKEOVER: usize = 1047;
+pub(crate) const CMD_CONFLICT_STANDBY: usize = 1048;
+pub(crate) const CMD_CONFLICT_EXIT: usize = 1049;
+pub(crate) const CMD_PAUSE: usize = 1050;
+pub(crate) const CMD_PIN_HUD: usize = 1051;
+pub(crate) const CMD_OPEN_CONFIG: usize = 1060;
+pub(crate) const CMD_OPEN_GLOSSARY: usize = 1061;
+pub(crate) const CMD_OPEN_TEMPLATES: usize = 1062;
+pub(crate) const CMD_RELOAD_CONFIG: usize = 1063;
+pub(crate) const CMD_DIAG_LAST_ERR: usize = 1070;
+pub(crate) const CMD_DIAG_VERIFY: usize = 1071;
+pub(crate) const CMD_DIAG_OPEN_LOG: usize = 1072;
+pub(crate) const CMD_DIAG_OPEN_DIR: usize = 1073;
+pub(crate) const CMD_DIAG_CLEAR_LOGS: usize = 1074;
+pub(crate) const CMD_EXIT: usize = 1099;
 
 fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -110,12 +120,213 @@ struct HudVisualState {
     accent_bgr: u32,
     meter: f32,
     caption: String,
+    lang_badge: &'static str,
+    script_badge: &'static str,
+    last_infer_ms: u64,
 }
 
 static HUD_VISUAL: Mutex<Option<HudVisualState>> = Mutex::new(None);
 static TRAY_STATE: Mutex<Option<Arc<Mutex<AppState>>>> = Mutex::new(None);
+static TRAY_HWND_GLOBAL: Mutex<isize> = Mutex::new(0);
 static HUD_HWND_GLOBAL: Mutex<isize> = Mutex::new(0);
 static CAP_HWND_GLOBAL: Mutex<isize> = Mutex::new(0);
+static TRAY_ICON_GLOBAL: Mutex<isize> = Mutex::new(0);
+static HUD_PINNED: AtomicBool = AtomicBool::new(false);
+static HUD_HOVER_BTN: AtomicI32 = AtomicI32::new(-1);
+
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const PILL_W: i32 = 720;
+const PILL_H: i32 = 48;
+const CAP_W: i32 = 720;
+const CAP_H: i32 = 54;
+
+struct HudDragState {
+    dragging: bool,
+    offset_x: i32,
+    offset_y: i32,
+}
+
+static HUD_DRAG: Mutex<HudDragState> = Mutex::new(HudDragState {
+    dragging: false,
+    offset_x: 0,
+    offset_y: 0,
+});
+
+pub(crate) fn is_hud_pinned() -> bool {
+    HUD_PINNED.load(Ordering::Relaxed)
+}
+
+fn make_hud_font(height: i32, weight: i32) -> HFONT {
+    let face = wide_z("Segoe UI");
+    unsafe {
+        CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            PCWSTR(face.as_ptr()),
+        )
+    }
+}
+
+fn clamp_hud_pos(x: i32, y: i32) -> (i32, i32) {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(GetSystemMetrics(SM_CXSCREEN)).max(800);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(600);
+        let cx = x.clamp(vx + 6, (vx + vw - PILL_W - 6).max(vx + 6));
+        let cy = y.clamp(vy + 6, (vy + vh - PILL_H - 6).max(vy + 6));
+        (cx, cy)
+    }
+}
+
+fn move_hud_and_caption(x: i32, y: i32) {
+    let (cx, cy) = clamp_hud_pos(x, y);
+    let h_raw = HUD_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
+    let c_raw = CAP_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
+    unsafe {
+        if h_raw != 0 {
+            let _ = SetWindowPos(
+                HWND(h_raw as *mut _),
+                HWND_TOPMOST,
+                cx,
+                cy,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        if c_raw != 0 {
+            let _ = SetWindowPos(
+                HWND(c_raw as *mut _),
+                HWND_TOPMOST,
+                cx,
+                cy + PILL_H + 8,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+fn lang_badge_label(mode: &str) -> &'static str {
+    match mode {
+        "en" => "EN",
+        "hi" => "HI",
+        "auto_utterance" => "AUTO",
+        _ => "HINGLISH",
+    }
+}
+
+fn script_badge_label(script: &str) -> &'static str {
+    if script.eq_ignore_ascii_case("devanagari") {
+        "DEVA"
+    } else {
+        "LAT"
+    }
+}
+
+/// Programmatically builds a crisp 32x32 ARGB circular microphone/waveform badge HICON
+/// so the Windows system tray never falls back to the generic IDI_APPLICATION white box.
+fn create_tray_badge_icon(accent_bgr: u32) -> HICON {
+    const W: i32 = 32;
+    const H: i32 = 32;
+    let ar = (accent_bgr & 0xFF) as u32;
+    let ag = ((accent_bgr >> 8) & 0xFF) as u32;
+    let ab = ((accent_bgr >> 16) & 0xFF) as u32;
+
+    let mut pixels = vec![0u32; (W * H) as usize];
+    let cx = 15.5f32;
+    let cy = 15.5f32;
+
+    for y in 0..H {
+        for x in 0..W {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let px = if dist <= 14.8 {
+                if dist >= 11.4 {
+                    // Outer accent ring
+                    (0xFFu32 << 24) | (ar << 16) | (ag << 8) | ab
+                } else {
+                    // Dark slate interior (#14161C)
+                    (0xFFu32 << 24) | (0x14u32 << 16) | (0x16u32 << 8) | 0x1Cu32
+                }
+            } else {
+                0x00000000
+            };
+            pixels[(y * W + x) as usize] = px;
+        }
+    }
+
+    // Crisp 3-bar white waveform glyph centered in the badge
+    let bars = [(9..=11, 13..=19), (14..=17, 9..=23), (20..=22, 13..=19)];
+    let white = (0xFFu32 << 24) | (0xFAu32 << 16) | (0xF5u32 << 8) | 0xF2u32;
+    for (xr, yr) in bars {
+        for y in yr {
+            for x in xr.clone() {
+                pixels[(y * W + x) as usize] = white;
+            }
+        }
+    }
+
+    let mask = vec![0u8; (W * H / 8) as usize];
+    unsafe {
+        let hbm_color = CreateBitmap(W, H, 1, 32, Some(pixels.as_ptr() as *const _));
+        let hbm_mask = CreateBitmap(W, H, 1, 1, Some(mask.as_ptr() as *const _));
+        let info = ICONINFO {
+            fIcon: BOOL(1),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let icon = CreateIconIndirect(&info)
+            .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
+        let _ = DeleteObject(hbm_color);
+        let _ = DeleteObject(hbm_mask);
+        icon
+    }
+}
+
+fn update_tray_icon(tray_hwnd: HWND, accent_bgr: u32, tip_suffix: &str) {
+    let new_icon = create_tray_badge_icon(accent_bgr);
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: tray_hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_TIP,
+        hIcon: new_icon,
+        ..Default::default()
+    };
+    let tip = format!("LocalWhisper v{} (#{}) — {}", embedded::APP_VERSION, embedded::BUILD_NUMBER, tip_suffix);
+    for (i, ch) in tip.encode_utf16().take(127).enumerate() {
+        nid.szTip[i] = ch;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+    if let Ok(mut g) = TRAY_ICON_GLOBAL.lock() {
+        let old = *g;
+        *g = new_icon.0 as isize;
+        if old != 0 {
+            unsafe {
+                let _ = DestroyIcon(HICON(old as *mut _));
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct HudController {
@@ -127,19 +338,54 @@ unsafe impl Send for HudController {}
 unsafe impl Sync for HudController {}
 
 impl HudController {
+    pub fn sync_badges(&self, language_mode: &str, hindi_script: &str, last_infer_ms: u64) {
+        if let Ok(mut guard) = HUD_VISUAL.lock() {
+            let lang_badge = lang_badge_label(language_mode);
+            let script_badge = script_badge_label(hindi_script);
+            if let Some(ref mut g) = *guard {
+                g.lang_badge = lang_badge;
+                g.script_badge = script_badge;
+                if last_infer_ms > 0 {
+                    g.last_infer_ms = last_infer_ms;
+                }
+            } else {
+                *guard = Some(HudVisualState {
+                    text: "LocalWhisper Ready  (Win+D)".into(),
+                    accent_bgr: COLOR_EMERALD,
+                    meter: -1.0,
+                    caption: String::new(),
+                    lang_badge,
+                    script_badge,
+                    last_infer_ms,
+                });
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(self.hud_hwnd, None, false);
+        }
+    }
+
     pub fn show_status(&self, text: &str, accent_bgr: u32, meter: f32) {
         if let Ok(mut guard) = HUD_VISUAL.lock() {
-            let cap = guard.as_ref().map(|g| g.caption.clone()).unwrap_or_default();
+            let (cap, lang_badge, script_badge, last_infer_ms) = guard
+                .as_ref()
+                .map(|g| (g.caption.clone(), g.lang_badge, g.script_badge, g.last_infer_ms))
+                .unwrap_or_else(|| (String::new(), "HINGLISH", "LAT", 0));
             *guard = Some(HudVisualState {
                 text: text.to_string(),
                 accent_bgr,
                 meter,
                 caption: cap,
+                lang_badge,
+                script_badge,
+                last_infer_ms,
             });
         }
         unsafe {
-            let _ = ShowWindow(self.hud_hwnd, SW_SHOWNOACTIVATE);
-            let _ = InvalidateRect(self.hud_hwnd, None, true);
+            if !IsWindowVisible(self.hud_hwnd).as_bool() {
+                let _ = ShowWindow(self.hud_hwnd, SW_SHOWNOACTIVATE);
+            }
+            let _ = InvalidateRect(self.hud_hwnd, None, false);
         }
     }
 
@@ -150,8 +396,10 @@ impl HudController {
             }
         }
         unsafe {
-            let _ = ShowWindow(self.cap_hwnd, SW_SHOWNOACTIVATE);
-            let _ = InvalidateRect(self.cap_hwnd, None, true);
+            if !IsWindowVisible(self.cap_hwnd).as_bool() {
+                let _ = ShowWindow(self.cap_hwnd, SW_SHOWNOACTIVATE);
+            }
+            let _ = InvalidateRect(self.cap_hwnd, None, false);
         }
     }
 
@@ -208,6 +456,7 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
         ..Default::default()
     };
     let wc_hud = WNDCLASSW {
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(hud_wnd_proc),
         hInstance: hinst.into(),
         lpszClassName: PCWSTR(hud_cls.as_ptr()),
@@ -237,18 +486,26 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
     .unwrap_or_default();
 
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let pill_w = 540;
-    let pill_h = 44;
+    let (saved_x, saved_y) = state
+        .lock()
+        .ok()
+        .map(|st| (st.config.hud_x, st.config.hud_y))
+        .unwrap_or((None, None));
+    let (init_x, init_y) = clamp_hud_pos(
+        saved_x.unwrap_or((screen_w - PILL_W) / 2),
+        saved_y.unwrap_or(18),
+    );
+
     let hud_hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             PCWSTR(hud_cls.as_ptr()),
             PCWSTR(wide_z("LocalWhisper HUD").as_ptr()),
             WS_POPUP,
-            (screen_w - pill_w) / 2,
-            18,
-            pill_w,
-            pill_h,
+            init_x,
+            init_y,
+            PILL_W,
+            PILL_H,
             HWND::default(),
             None,
             hinst,
@@ -257,18 +514,16 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
     }
     .unwrap_or_default();
 
-    let cap_w = 600;
-    let cap_h = 56;
     let cap_hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             PCWSTR(hud_cls.as_ptr()),
             PCWSTR(wide_z("LocalWhisper Caption").as_ptr()),
             WS_POPUP,
-            (screen_w - cap_w) / 2,
-            18 + pill_h + 6,
-            cap_w,
-            cap_h,
+            init_x,
+            init_y + PILL_H + 8,
+            CAP_W,
+            CAP_H,
             HWND::default(),
             None,
             hinst,
@@ -277,6 +532,20 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
     }
     .unwrap_or_default();
 
+    // Frosted glass translucency + crisp rounded window region (eliminates black square corners)
+    unsafe {
+        let _ = SetLayeredWindowAttributes(hud_hwnd, COLORREF(0), 238, LWA_ALPHA);
+        let hud_rgn = CreateRoundRectRgn(0, 0, PILL_W + 1, PILL_H + 1, 24, 24);
+        let _ = SetWindowRgn(hud_hwnd, hud_rgn, true);
+
+        let _ = SetLayeredWindowAttributes(cap_hwnd, COLORREF(0), 234, LWA_ALPHA);
+        let cap_rgn = CreateRoundRectRgn(0, 0, CAP_W + 1, CAP_H + 1, 18, 18);
+        let _ = SetWindowRgn(cap_hwnd, cap_rgn, true);
+    }
+
+    if let Ok(mut g) = TRAY_HWND_GLOBAL.lock() {
+        *g = tray_hwnd.0 as isize;
+    }
     if let Ok(mut g) = HUD_HWND_GLOBAL.lock() {
         *g = hud_hwnd.0 as isize;
     }
@@ -284,17 +553,40 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
         *g = cap_hwnd.0 as isize;
     }
 
-    // Add system tray icon
+    let (normal_spec, prompt_spec, poll_ms, start_paused, init_lang, init_script) = {
+        let st = state.lock().unwrap();
+        (
+            HotkeySpec::parse(&st.config.hotkey_normal),
+            HotkeySpec::parse(&st.config.hotkey_prompt),
+            st.config.coexistence.poll_interval_ms as u32,
+            st.paused,
+            st.config.language_mode.clone(),
+            st.config.hindi_script.clone(),
+        )
+    };
+    HudController { hud_hwnd, cap_hwnd }.sync_badges(&init_lang, &init_script, 0);
+
+    // Add system tray icon with custom 32x32 ARGB badge
+    let init_color = if start_paused { COLOR_AMBER } else { COLOR_EMERALD };
+    let init_icon = create_tray_badge_icon(init_color);
+    if let Ok(mut g) = TRAY_ICON_GLOBAL.lock() {
+        *g = init_icon.0 as isize;
+    }
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: tray_hwnd,
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY_ICON,
-        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        hIcon: init_icon,
         ..Default::default()
     };
-    let tip = format!("LocalWhisper v{} (100% Offline)", embedded::APP_VERSION);
+    let tip = format!(
+        "LocalWhisper v{} (#{}) — {}",
+        embedded::APP_VERSION,
+        embedded::BUILD_NUMBER,
+        if start_paused { "Paused" } else { "100% Offline Ready" }
+    );
     for (i, ch) in tip.encode_utf16().take(127).enumerate() {
         nid.szTip[i] = ch;
     }
@@ -302,17 +594,17 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
     }
 
-    let (normal_spec, prompt_spec, poll_ms, start_paused) = {
-        let st = state.lock().unwrap();
-        (
-            HotkeySpec::parse(&st.config.hotkey_normal),
-            HotkeySpec::parse(&st.config.hotkey_prompt),
-            st.config.coexistence.poll_interval_ms as u32,
-            st.paused,
-        )
-    };
     GlobalHotkeyHook::set_paused(start_paused);
     let _hook = GlobalHotkeyHook::install(tray_hwnd, normal_spec, prompt_spec);
+    if let Ok(st) = state.lock() {
+        st.logs.log_daemon(&format!(
+            "HOTKEY_HOOK ok={} paused={} normal={} prompt={}",
+            _hook.is_some(),
+            start_paused,
+            st.config.hotkey_normal,
+            st.config.hotkey_prompt
+        ));
+    }
 
     unsafe {
         SetTimer(tray_hwnd, TIMER_COEXIST, poll_ms.max(1000), None);
@@ -335,6 +627,12 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
         let _ = KillTimer(tray_hwnd, TIMER_COEXIST);
         let _ = KillTimer(tray_hwnd, TIMER_HIDE_HUD);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        if let Ok(mut g) = TRAY_ICON_GLOBAL.lock() {
+            if *g != 0 {
+                let _ = DestroyIcon(HICON(*g as *mut _));
+                *g = 0;
+            }
+        }
         let _ = DestroyWindow(cap_hwnd);
         let _ = DestroyWindow(hud_hwnd);
         let _ = DestroyWindow(tray_hwnd);
@@ -369,167 +667,7 @@ fn show_tray_context_menu(hwnd: HWND) {
     let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) else {
         return;
     };
-    let Ok(st) = state.lock() else { return };
-
-    let flag = |checked: bool| {
-        if checked {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        }
-    };
-
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-
-        // Header
-        let hdr = format!("LocalWhisper v{} (Offline Tier 0)", embedded::APP_VERSION);
-        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(wide_z(&hdr).as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(wide_z("Privacy: 0 bytes sent externally").as_ptr()));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        // Direct dictation triggers
-        let start_lbl = if st.recording {
-            format!("Stop Dictation ({})", st.config.hotkey_normal)
-        } else {
-            format!("Start Dictation ({})", st.config.hotkey_normal)
-        };
-        let prompt_lbl = format!("Dictate as Template Prompt ({})", st.config.hotkey_prompt);
-        let _ = AppendMenuW(menu, MF_STRING, CMD_DICTATE_NORMAL, PCWSTR(wide_z(&start_lbl).as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_DICTATE_PROMPT, PCWSTR(wide_z(&prompt_lbl).as_ptr()));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        // Language Mode submenu
-        if let Ok(lang_sub) = CreatePopupMenu() {
-            let _ = AppendMenuW(lang_sub, flag(st.config.language_mode == "hinglish_auto"), CMD_LANG_HINGLISH, PCWSTR(wide_z("Hinglish (Auto per-clause)").as_ptr()));
-            let _ = AppendMenuW(lang_sub, flag(st.config.language_mode == "en"), CMD_LANG_EN, PCWSTR(wide_z("English Only").as_ptr()));
-            let _ = AppendMenuW(lang_sub, flag(st.config.language_mode == "hi"), CMD_LANG_HI, PCWSTR(wide_z("Hindi Only").as_ptr()));
-            let _ = AppendMenuW(lang_sub, flag(st.config.language_mode == "auto_utterance"), CMD_LANG_AUTO, PCWSTR(wide_z("Auto (Whole Utterance)").as_ptr()));
-            let _ = AppendMenuW(menu, MF_POPUP, lang_sub.0 as usize, PCWSTR(wide_z("Language Mode").as_ptr()));
-        }
-
-        // Hindi Script submenu
-        if let Ok(script_sub) = CreatePopupMenu() {
-            let _ = AppendMenuW(script_sub, flag(st.config.hindi_script == "latin"), CMD_SCRIPT_LATIN, PCWSTR(wide_z("Romanized (Latin)").as_ptr()));
-            let _ = AppendMenuW(script_sub, flag(st.config.hindi_script == "devanagari"), CMD_SCRIPT_DEV, PCWSTR(wide_z("Devanagari").as_ptr()));
-            let _ = AppendMenuW(menu, MF_POPUP, script_sub.0 as usize, PCWSTR(wide_z("Hindi Output").as_ptr()));
-        }
-
-        // Live Streaming submenu (+ Streaming Language)
-        if let Ok(live_sub) = CreatePopupMenu() {
-            let _ = AppendMenuW(live_sub, flag(st.config.asr.live_mode == "off"), CMD_LIVE_OFF, PCWSTR(wide_z("Off (Final Pass Only)").as_ptr()));
-            let _ = AppendMenuW(live_sub, flag(st.config.asr.live_mode == "preview"), CMD_LIVE_PREVIEW, PCWSTR(wide_z("HUD Caption Preview").as_ptr()));
-            let _ = AppendMenuW(live_sub, flag(st.config.asr.live_mode == "commit_type"), CMD_LIVE_COMMIT, PCWSTR(wide_z("Live Commit-to-App Typing").as_ptr()));
-            let _ = AppendMenuW(live_sub, MF_SEPARATOR, 0, PCWSTR::null());
-            if let Ok(ll_sub) = CreatePopupMenu() {
-                let _ = AppendMenuW(ll_sub, flag(st.config.asr.live_language == "auto"), CMD_LIVE_LANG_AUTO, PCWSTR(wide_z("Auto (Match Language Mode)").as_ptr()));
-                let _ = AppendMenuW(ll_sub, flag(st.config.asr.live_language == "en"), CMD_LIVE_LANG_EN, PCWSTR(wide_z("English (EN)").as_ptr()));
-                let _ = AppendMenuW(ll_sub, flag(st.config.asr.live_language == "hi"), CMD_LIVE_LANG_HI, PCWSTR(wide_z("Hindi (HI)").as_ptr()));
-                let _ = AppendMenuW(live_sub, MF_POPUP, ll_sub.0 as usize, PCWSTR(wide_z("Streaming Language").as_ptr()));
-            }
-            let _ = AppendMenuW(menu, MF_POPUP, live_sub.0 as usize, PCWSTR(wide_z("Live Streaming").as_ptr()));
-        }
-
-        // Copy Last submenu
-        if let Ok(copy_sub) = CreatePopupMenu() {
-            let out_flag = if st.last_output.is_empty() { MF_STRING | MF_GRAYED } else { MF_STRING };
-            let raw_flag = if st.last_raw.is_empty() { MF_STRING | MF_GRAYED } else { MF_STRING };
-            let _ = AppendMenuW(copy_sub, out_flag, CMD_COPY_LAST_OUT, PCWSTR(wide_z("Last Output").as_ptr()));
-            let _ = AppendMenuW(copy_sub, raw_flag, CMD_COPY_LAST_RAW, PCWSTR(wide_z("Verbatim Speech (Raw)").as_ptr()));
-            let _ = AppendMenuW(menu, MF_POPUP, copy_sub.0 as usize, PCWSTR(wide_z("Copy Last").as_ptr()));
-        }
-
-        // Audio & Output submenu
-        if let Ok(audio_sub) = CreatePopupMenu() {
-            let warm_lbl = format!("Always-Warm Mic ({} ms pre-roll)", st.config.audio.preroll_ms);
-            let _ = AppendMenuW(audio_sub, flag(st.config.audio.always_warm_mic), CMD_TOGGLE_WARM_MIC, PCWSTR(wide_z(&warm_lbl).as_ptr()));
-            let _ = AppendMenuW(audio_sub, flag(st.config.delivery.use_ghost_paste), CMD_TOGGLE_GHOST_PASTE, PCWSTR(wide_z("Instant Ghost Paste (Ctrl+V)").as_ptr()));
-            let _ = AppendMenuW(audio_sub, flag(st.config.audio.save_last_wav), CMD_TOGGLE_SAVE_WAV, PCWSTR(wide_z("Save last_capture.wav").as_ptr()));
-            let _ = AppendMenuW(audio_sub, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(audio_sub, flag(st.config.prompt_template.enabled), CMD_TOGGLE_PROMPT_TMPL, PCWSTR(wide_z("Offline Prompt Templates").as_ptr()));
-            let _ = AppendMenuW(audio_sub, flag(st.config.prompt_template.save_raw_to_winv), CMD_TOGGLE_SAVE_WINV, PCWSTR(wide_z("Save Verbatim to Win+V History").as_ptr()));
-            let _ = AppendMenuW(menu, MF_POPUP, audio_sub.0 as usize, PCWSTR(wide_z("Audio & Output").as_ptr()));
-        }
-
-        // Settings & Tuning submenu
-        if let Ok(set_sub) = CreatePopupMenu() {
-            let _ = AppendMenuW(set_sub, flag(st.config.asr.keep_both_packs_warm), CMD_TOGGLE_WARM_BOTH, PCWSTR(wide_z("Keep Both EN & HI Packs Warm").as_ptr()));
-            let _ = AppendMenuW(set_sub, flag(st.config.asr.silence_hallucination_filter), CMD_TOGGLE_HALLUC, PCWSTR(wide_z("Filter Silence & Hallucinations").as_ptr()));
-            if let Ok(beam_sub) = CreatePopupMenu() {
-                for b in 1..=4usize {
-                    let lbl = format!("Beam {b}{}", if b == 2 { " (Default)" } else { "" });
-                    let _ = AppendMenuW(beam_sub, flag(st.config.asr.beam_size as usize == b), CMD_BEAM_BASE + b, PCWSTR(wide_z(&lbl).as_ptr()));
-                }
-                let _ = AppendMenuW(set_sub, MF_POPUP, beam_sub.0 as usize, PCWSTR(wide_z("Beam Size").as_ptr()));
-            }
-            if let Ok(thr_sub) = CreatePopupMenu() {
-                for t_cnt in 1..=8usize {
-                    let lbl = format!("{t_cnt} threads");
-                    let _ = AppendMenuW(thr_sub, flag(st.config.asr.num_threads == t_cnt), CMD_THREAD_BASE + t_cnt, PCWSTR(wide_z(&lbl).as_ptr()));
-                }
-                let _ = AppendMenuW(set_sub, MF_POPUP, thr_sub.0 as usize, PCWSTR(wide_z("CPU Threads (Restart to Apply)").as_ptr()));
-            }
-            if let Ok(pad_sub) = CreatePopupMenu() {
-                for (ms, cmd_id) in [(100, CMD_PAD_100), (200, CMD_PAD_200), (250, CMD_PAD_250), (400, CMD_PAD_400), (600, CMD_PAD_600)] {
-                    let lbl = format!("{ms} ms");
-                    let _ = AppendMenuW(pad_sub, flag(st.config.asr.pad_ms == ms), cmd_id, PCWSTR(wide_z(&lbl).as_ptr()));
-                }
-                let _ = AppendMenuW(set_sub, MF_POPUP, pad_sub.0 as usize, PCWSTR(wide_z("Silence Pad").as_ptr()));
-            }
-            let _ = AppendMenuW(set_sub, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(set_sub, MF_STRING, CMD_OPEN_CONFIG, PCWSTR(wide_z("Edit config.local.json...").as_ptr()));
-            let _ = AppendMenuW(set_sub, MF_STRING, CMD_OPEN_GLOSSARY, PCWSTR(wide_z("Edit glossary.txt...").as_ptr()));
-            let _ = AppendMenuW(set_sub, MF_STRING, CMD_OPEN_TEMPLATES, PCWSTR(wide_z("Edit offline_templates.md...").as_ptr()));
-            let _ = AppendMenuW(set_sub, MF_STRING, CMD_RELOAD_CONFIG, PCWSTR(wide_z("Reload Config & Glossary").as_ptr()));
-            let _ = AppendMenuW(menu, MF_POPUP, set_sub.0 as usize, PCWSTR(wide_z("Settings").as_ptr()));
-        }
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        // Daemon Coexistence submenu
-        if let Ok(co_sub) = CreatePopupMenu() {
-            let _ = AppendMenuW(co_sub, MF_STRING, CMD_COEXIST_TAKEOVER, PCWSTR(wide_z("Take Over Win+D (Stop GroqWhisper)").as_ptr()));
-            let _ = AppendMenuW(co_sub, MF_STRING, CMD_COEXIST_CHECK, PCWSTR(wide_z("Check for GroqWhisper Now").as_ptr()));
-            let _ = AppendMenuW(co_sub, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(co_sub, flag(st.config.coexistence.detect_groq_whisper), CMD_COEXIST_DETECT, PCWSTR(wide_z("Detect GroqWhisper (Read-Only Mutex)").as_ptr()));
-            let _ = AppendMenuW(co_sub, flag(st.config.coexistence.auto_pause_on_conflict), CMD_COEXIST_AUTOPAUSE, PCWSTR(wide_z("Auto-Pause Win+D on Conflict").as_ptr()));
-            let _ = AppendMenuW(co_sub, flag(st.config.coexistence.auto_resume_when_other_exits), CMD_COEXIST_AUTORESUME, PCWSTR(wide_z("Offer Resume When GroqWhisper Exits").as_ptr()));
-            if let Ok(pol_sub) = CreatePopupMenu() {
-                let pol = st.config.coexistence.on_startup_conflict.as_str();
-                let _ = AppendMenuW(pol_sub, flag(pol == "ask"), CMD_CONFLICT_ASK, PCWSTR(wide_z("Ask on Startup").as_ptr()));
-                let _ = AppendMenuW(pol_sub, flag(pol == "take_over"), CMD_CONFLICT_TAKEOVER, PCWSTR(wide_z("Take Over Automatically").as_ptr()));
-                let _ = AppendMenuW(pol_sub, flag(pol == "standby"), CMD_CONFLICT_STANDBY, PCWSTR(wide_z("Start in Standby").as_ptr()));
-                let _ = AppendMenuW(pol_sub, flag(pol == "exit"), CMD_CONFLICT_EXIT, PCWSTR(wide_z("Exit").as_ptr()));
-                let _ = AppendMenuW(co_sub, MF_POPUP, pol_sub.0 as usize, PCWSTR(wide_z("Startup Conflict Policy").as_ptr()));
-            }
-            let _ = AppendMenuW(menu, MF_POPUP, co_sub.0 as usize, PCWSTR(wide_z("Daemon Coexistence").as_ptr()));
-        }
-
-        // Offline Stats & Privacy
-        let _ = AppendMenuW(menu, MF_STRING, CMD_STATS, PCWSTR(wide_z("Offline Stats & Privacy...").as_ptr()));
-
-        // Diagnostics submenu
-        if let Ok(diag_sub) = CreatePopupMenu() {
-            let err_flag = if st.last_error.is_some() { MF_STRING } else { MF_STRING | MF_GRAYED };
-            let _ = AppendMenuW(diag_sub, err_flag, CMD_DIAG_LAST_ERR, PCWSTR(wide_z("View Last Error Details...").as_ptr()));
-            let _ = AppendMenuW(diag_sub, MF_STRING, CMD_DIAG_VERIFY, PCWSTR(wide_z("Verify Embedded Checksums...").as_ptr()));
-            let _ = AppendMenuW(diag_sub, MF_STRING, CMD_DIAG_OPEN_LOG, PCWSTR(wide_z("Open daemon.log").as_ptr()));
-            let _ = AppendMenuW(diag_sub, MF_STRING, CMD_DIAG_OPEN_DIR, PCWSTR(wide_z("Open Data Folder").as_ptr()));
-            let _ = AppendMenuW(diag_sub, MF_STRING, CMD_DIAG_CLEAR_LOGS, PCWSTR(wide_z("Clear Transient Logs").as_ptr()));
-            let _ = AppendMenuW(menu, MF_POPUP, diag_sub.0 as usize, PCWSTR(wide_z("Diagnostics").as_ptr()));
-        }
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let pause_lbl = if st.paused { "Resume Hotkeys" } else { "Pause Hotkeys" };
-        let _ = AppendMenuW(menu, flag(st.paused), CMD_PAUSE, PCWSTR(wide_z(pause_lbl).as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(wide_z("Exit").as_ptr()));
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
-        let _ = DestroyMenu(menu);
-    }
+    crate::win::glass_menu::show_glass_menu(hwnd, state);
 }
 
 fn trigger_dictation_toggle(hwnd: HWND, prompt_mode: bool) {
@@ -544,6 +682,7 @@ fn trigger_dictation_toggle(hwnd: HWND, prompt_mode: bool) {
             GlobalHotkeyHook::set_recording(true);
             let col = if prompt_mode { COLOR_PURPLE } else { COLOR_RED };
             let lbl = if prompt_mode { "TEMPLATE REC  00:00" } else { "REC  00:00" };
+            update_tray_icon(hwnd, col, if prompt_mode { "Recording Template..." } else { "Recording..." });
             hud.show_status(lbl, col, 0.1);
             unsafe { SetTimer(hwnd, TIMER_REC_HUD, 60, None); }
         } else {
@@ -583,6 +722,17 @@ unsafe extern "system" fn tray_wnd_proc(
             return LRESULT(0);
         }
         WM_LW_HIDE_HUD_LATER => {
+            let paused = TRAY_STATE
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .and_then(|s| s.lock().ok().map(|st| st.paused))
+                .unwrap_or(false);
+            update_tray_icon(
+                hwnd,
+                if paused { COLOR_AMBER } else { COLOR_EMERALD },
+                if paused { "Paused" } else { "100% Offline Ready" },
+            );
             unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 2400, None); }
             return LRESULT(0);
         }
@@ -592,19 +742,34 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_LW_HOTKEY_CANCEL => {
             if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
-                let worker = if let Ok(mut st) = state.lock() {
+                let (rec_opt, worker, paused) = if let Ok(mut st) = state.lock() {
                     st.recording = false;
-                    st.recorder.cancel_recording();
-                    st.live_worker.take()
+                    st.logs.log_daemon("REC_CANCEL");
+                    (Some(st.recorder.clone()), st.live_worker.take(), st.paused)
                 } else {
-                    None
+                    (None, None, false)
                 };
+                if let Some(rec) = rec_opt {
+                    if let Ok(mut r) = rec.lock() {
+                        r.cancel_recording();
+                    }
+                }
                 if let Some(h) = worker {
                     let _ = h.join();
                 }
                 GlobalHotkeyHook::set_recording(false);
                 unsafe { let _ = KillTimer(hwnd, TIMER_REC_HUD); }
-                current_hud().hide_all();
+                update_tray_icon(
+                    hwnd,
+                    if paused { COLOR_AMBER } else { COLOR_EMERALD },
+                    if paused { "Paused" } else { "100% Offline Ready" },
+                );
+                if HUD_PINNED.load(Ordering::Relaxed) {
+                    current_hud().hide_caption();
+                    current_hud().show_status("LocalWhisper Ready  (Win+D)", COLOR_EMERALD, -1.0);
+                } else {
+                    current_hud().hide_all();
+                }
             }
             return LRESULT(0);
         }
@@ -612,27 +777,38 @@ unsafe extern "system" fn tray_wnd_proc(
             let tid = wparam.0;
             if tid == TIMER_REC_HUD {
                 if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
-                    if let Ok(st) = state.lock() {
+                    let snap = state.try_lock().ok().and_then(|st| {
                         if st.recording {
                             let secs = st.rec_start.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                             let prefix = if st.prompt_mode { "TEMPLATE REC" } else { "REC" };
                             let col = if st.prompt_mode { COLOR_PURPLE } else { COLOR_RED };
                             let txt = format!(
-                                "{prefix}  {:02}:{:02}   ({} stop | Esc cancel)",
+                                "{prefix}  {:02}:{:02}  ({} stop | Esc cancel)",
                                 secs / 60,
                                 secs % 60,
                                 st.config.hotkey_normal
                             );
-                            current_hud().show_status(&txt, col, st.recorder.audio_level());
+                            Some((txt, col, st.recorder.clone()))
+                        } else {
+                            None
                         }
+                    });
+                    if let Some((txt, col, rec)) = snap {
+                        let level = rec.try_lock().map(|r| r.audio_level()).unwrap_or(0.0);
+                        current_hud().show_status(&txt, col, level);
                     }
                 }
             } else if tid == TIMER_HIDE_HUD {
                 unsafe { let _ = KillTimer(hwnd, TIMER_HIDE_HUD); }
-                current_hud().hide_all();
+                if HUD_PINNED.load(Ordering::Relaxed) {
+                    current_hud().hide_caption();
+                    current_hud().show_status("LocalWhisper Ready  (Win+D)", COLOR_EMERALD, -1.0);
+                } else {
+                    current_hud().hide_all();
+                }
             } else if tid == TIMER_COEXIST {
                 if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
-                    if let Ok(mut st) = state.lock() {
+                    let auto_paused = if let Ok(mut st) = state.try_lock() {
                         let other = st.config.coexistence.detect_groq_whisper
                             && coexistence::is_groq_whisper_mutex_present();
                         let action = ConflictStateMachine::evaluate(&ConflictEvaluationInput {
@@ -650,7 +826,15 @@ unsafe extern "system" fn tray_wnd_proc(
                             st.paused = true;
                             GlobalHotkeyHook::set_paused(true);
                             st.logs.log_daemon("COEXISTENCE_AUTO_PAUSED");
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if auto_paused {
+                        update_tray_icon(hwnd, COLOR_AMBER, "Paused (GroqWhisper active)");
                     }
                 }
             }
@@ -663,7 +847,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     CMD_DICTATE_NORMAL => trigger_dictation_toggle(hwnd, false),
                     CMD_DICTATE_PROMPT => trigger_dictation_toggle(hwnd, true),
                     CMD_LANG_HINGLISH | CMD_LANG_EN | CMD_LANG_HI | CMD_LANG_AUTO => {
-                        if let Ok(mut st) = state.lock() {
+                        let badges = if let Ok(mut st) = state.lock() {
                             st.config.language_mode = match cmd {
                                 CMD_LANG_EN => "en",
                                 CMD_LANG_HI => "hi",
@@ -673,14 +857,28 @@ unsafe extern "system" fn tray_wnd_proc(
                             .into();
                             let dir = st.data_dir.clone();
                             save_config_local(&mut st.config, &dir);
+                            st.logs.log_daemon(&format!("MODE_CHANGE source=tray lang_mode={}", st.config.language_mode));
+                            Some((st.config.language_mode.clone(), st.config.hindi_script.clone()))
+                        } else {
+                            None
+                        };
+                        if let Some((lang, script)) = badges {
+                            current_hud().sync_badges(&lang, &script, 0);
                         }
                     }
                     CMD_SCRIPT_DEV | CMD_SCRIPT_LATIN => {
-                        if let Ok(mut st) = state.lock() {
+                        let badges = if let Ok(mut st) = state.lock() {
                             st.config.hindi_script =
                                 if cmd == CMD_SCRIPT_LATIN { "latin" } else { "devanagari" }.into();
                             let dir = st.data_dir.clone();
                             save_config_local(&mut st.config, &dir);
+                            st.logs.log_daemon(&format!("SCRIPT_CHANGE source=tray hindi_script={}", st.config.hindi_script));
+                            Some((st.config.language_mode.clone(), st.config.hindi_script.clone()))
+                        } else {
+                            None
+                        };
+                        if let Some((lang, script)) = badges {
+                            current_hud().sync_badges(&lang, &script, 0);
                         }
                     }
                     CMD_LIVE_OFF | CMD_LIVE_PREVIEW | CMD_LIVE_COMMIT => {
@@ -722,12 +920,20 @@ unsafe extern "system" fn tray_wnd_proc(
                         }
                     }
                     CMD_TOGGLE_WARM_MIC => {
-                        if let Ok(mut st) = state.lock() {
+                        let rec_task = if let Ok(mut st) = state.lock() {
                             st.config.audio.always_warm_mic = !st.config.audio.always_warm_mic;
                             let warm = st.config.audio.always_warm_mic && !st.paused;
-                            let _ = st.recorder.set_keep_warm(warm);
                             let dir = st.data_dir.clone();
                             save_config_local(&mut st.config, &dir);
+                            st.logs.log_daemon(&format!("MIC_WARM_TOGGLE enabled={warm}"));
+                            Some((st.recorder.clone(), warm))
+                        } else {
+                            None
+                        };
+                        if let Some((rec, warm)) = rec_task {
+                            if let Ok(mut r) = rec.lock() {
+                                let _ = r.set_keep_warm(warm);
+                            }
                         }
                     }
                     CMD_TOGGLE_GHOST_PASTE => {
@@ -800,44 +1006,60 @@ unsafe extern "system" fn tray_wnd_proc(
                         }
                     }
                     CMD_OPEN_CONFIG => {
-                        if let Ok(mut st) = state.lock() {
+                        let path_opt = state.lock().ok().map(|mut st| {
                             let dir = st.data_dir.clone();
                             let cfg_path = dir.join("config.local.json");
                             if !cfg_path.exists() {
                                 save_config_local(&mut st.config, &dir);
                             }
+                            cfg_path
+                        });
+                        if let Some(cfg_path) = path_opt {
                             shell_open(&cfg_path);
                         }
                     }
                     CMD_OPEN_GLOSSARY => {
-                        if let Ok(st) = state.lock() {
+                        let path_opt = state.lock().ok().map(|st| {
                             let gpath = st.data_dir.join("glossary.txt");
                             if !gpath.exists() {
                                 let _ = std::fs::write(&gpath, embedded::DEFAULT_GLOSSARY_TXT);
                             }
+                            gpath
+                        });
+                        if let Some(gpath) = path_opt {
                             shell_open(&gpath);
                         }
                     }
                     CMD_OPEN_TEMPLATES => {
-                        if let Ok(st) = state.lock() {
+                        let path_opt = state.lock().ok().map(|st| {
                             let pdir = st.data_dir.join("prompts");
                             let _ = std::fs::create_dir_all(&pdir);
                             let tpath = pdir.join("offline_templates.md");
                             if !tpath.exists() {
                                 let _ = std::fs::write(&tpath, embedded::DEFAULT_OFFLINE_TEMPLATES_MD);
                             }
+                            tpath
+                        });
+                        if let Some(tpath) = path_opt {
                             shell_open(&tpath);
                         }
                     }
                     CMD_RELOAD_CONFIG => {
-                        if let Ok(mut st) = state.lock() {
+                        let badges = if let Ok(mut st) = state.lock() {
                             let dir = st.data_dir.clone();
                             st.config = crate::win::load_config(&dir);
                             st.glossary = load_glossary(&dir);
                             st.formatter = load_formatter(&dir);
-                            current_hud().show_status("Config & glossary reloaded", COLOR_EMERALD, -1.0);
-                            unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 1600, None); }
+                            st.logs.log_daemon("CONFIG_RELOADED");
+                            Some((st.config.language_mode.clone(), st.config.hindi_script.clone()))
+                        } else {
+                            None
+                        };
+                        if let Some((lang, script)) = badges {
+                            current_hud().sync_badges(&lang, &script, 0);
                         }
+                        current_hud().show_status("Config & glossary reloaded", COLOR_EMERALD, -1.0);
+                        unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 1600, None); }
                     }
                     CMD_COEXIST_TAKEOVER => {
                         if let Ok(mut st) = state.lock() {
@@ -915,7 +1137,7 @@ unsafe extern "system" fn tray_wnd_proc(
                                 current_process_ram_mb(),
                             );
                             let msg = format!(
-                                "LocalWhisper v{} (100% Offline)
+                                "LocalWhisper {} (100% Offline)
 
                                  External Network Egress: {} B sent
                                  Language Mode: {}
@@ -925,7 +1147,7 @@ unsafe extern "system" fn tray_wnd_proc(
                                  Today Clips / Words: {} / {}
                                  Avg RTF: {:.2}x
                                  Data Dir: {}",
-                                embedded::APP_VERSION,
+                                embedded::version_build_label(),
                                 snap.bytes_sent_external,
                                 snap.language_mode,
                                 snap.active_packs,
@@ -937,6 +1159,7 @@ unsafe extern "system" fn tray_wnd_proc(
                                 snap.avg_rtf,
                                 st.data_dir.display()
                             );
+                            drop(st);
                             unsafe {
                                 MessageBoxW(
                                     hwnd,
@@ -948,19 +1171,18 @@ unsafe extern "system" fn tray_wnd_proc(
                         }
                     }
                     CMD_DIAG_LAST_ERR => {
-                        if let Ok(st) = state.lock() {
-                            let msg = st
-                                .last_error
-                                .clone()
-                                .unwrap_or_else(|| "No errors recorded.".into());
-                            unsafe {
-                                MessageBoxW(
-                                    hwnd,
-                                    PCWSTR(wide_z(&msg).as_ptr()),
-                                    PCWSTR(wide_z("LocalWhisper · Last Error Details").as_ptr()),
-                                    MB_OK | MB_ICONWARNING,
-                                );
-                            }
+                        let msg = state
+                            .lock()
+                            .ok()
+                            .and_then(|st| st.last_error.clone())
+                            .unwrap_or_else(|| "No errors recorded.".into());
+                        unsafe {
+                            MessageBoxW(
+                                hwnd,
+                                PCWSTR(wide_z(&msg).as_ptr()),
+                                PCWSTR(wide_z("LocalWhisper · Last Error Details").as_ptr()),
+                                MB_OK | MB_ICONWARNING,
+                            );
                         }
                     }
                     CMD_DIAG_VERIFY => {
@@ -985,17 +1207,21 @@ All Valid: {}
                         }
                     }
                     CMD_DIAG_OPEN_LOG => {
-                        if let Ok(st) = state.lock() {
+                        let path_opt = state.lock().ok().map(|st| {
                             let lp = st.data_dir.join("daemon.log");
                             if !lp.exists() {
                                 let _ = std::fs::write(&lp, "");
                             }
+                            lp
+                        });
+                        if let Some(lp) = path_opt {
                             shell_open(&lp);
                         }
                     }
                     CMD_DIAG_OPEN_DIR => {
-                        if let Ok(st) = state.lock() {
-                            shell_open(&st.data_dir);
+                        let path_opt = state.lock().ok().map(|st| st.data_dir.clone());
+                        if let Some(dir) = path_opt {
+                            shell_open(&dir);
                         }
                     }
                     CMD_DIAG_CLEAR_LOGS => {
@@ -1005,15 +1231,40 @@ All Valid: {}
                             unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 1400, None); }
                         }
                     }
+                    CMD_PIN_HUD => {
+                        let next = !HUD_PINNED.load(Ordering::Relaxed);
+                        HUD_PINNED.store(next, Ordering::Relaxed);
+                        if next {
+                            current_hud().show_status("LocalWhisper Ready  (Win+D)", COLOR_EMERALD, -1.0);
+                        } else {
+                            let is_rec = state.lock().map(|s| s.recording).unwrap_or(false);
+                            if !is_rec {
+                                current_hud().hide_all();
+                            }
+                        }
+                    }
                     CMD_PAUSE => {
-                        if let Ok(mut st) = state.lock() {
+                        let rec_task = if let Ok(mut st) = state.lock() {
                             st.paused = !st.paused;
                             GlobalHotkeyHook::set_paused(st.paused);
                             let warm = st.config.audio.always_warm_mic && !st.paused;
-                            let _ = st.recorder.set_keep_warm(warm);
+                            st.logs.log_daemon(&format!("PAUSE_TOGGLE paused={}", st.paused));
+                            Some((st.recorder.clone(), warm, st.paused))
+                        } else {
+                            None
+                        };
+                        if let Some((rec, warm, paused)) = rec_task {
+                            if let Ok(mut r) = rec.lock() {
+                                let _ = r.set_keep_warm(warm);
+                            }
+                            update_tray_icon(
+                                hwnd,
+                                if paused { COLOR_AMBER } else { COLOR_EMERALD },
+                                if paused { "Paused" } else { "100% Offline Ready" },
+                            );
                         }
                     }
-                    CMD_EXIT => unsafe { PostQuitMessage(0) },
+                    CMD_EXIT => { crate::win::glass_menu::hide_glass_menu(); unsafe { PostQuitMessage(0) }; },
                     _ => {}
                 }
             }
@@ -1028,68 +1279,475 @@ All Valid: {}
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+fn hud_button_rects(rc: RECT) -> (RECT, RECT, RECT, RECT) {
+    let top = rc.top + 9;
+    let bottom = rc.bottom - 9;
+    let menu_btn = RECT { left: rc.right - 76, top, right: rc.right - 12, bottom };
+    let script_btn = RECT { left: rc.right - 138, top, right: rc.right - 84, bottom };
+    let lang_btn = RECT { left: rc.right - 228, top, right: rc.right - 146, bottom };
+    let stats_btn = RECT { left: rc.right - 340, top, right: rc.right - 236, bottom };
+    (stats_btn, lang_btn, script_btn, menu_btn)
+}
+
+fn pt_in_rect(x: i32, y: i32, r: RECT) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+fn hit_hud_button(x: i32, y: i32, rc: RECT) -> i32 {
+    let (stats_btn, lang_btn, script_btn, menu_btn) = hud_button_rects(rc);
+    if pt_in_rect(x, y, stats_btn) {
+        0
+    } else if pt_in_rect(x, y, lang_btn) {
+        1
+    } else if pt_in_rect(x, y, script_btn) {
+        2
+    } else if pt_in_rect(x, y, menu_btn) {
+        3
+    } else {
+        -1
+    }
+}
+
 unsafe extern "system" fn hud_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_PAINT {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-        let rc = ps.rcPaint;
+    let cap_raw = CAP_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
+    let is_caption_win = hwnd.0 as isize == cap_raw && cap_raw != 0;
 
-        let (text, accent, meter) = HUD_VISUAL
-            .lock()
-            .ok()
-            .and_then(|g| {
-                g.as_ref()
-                    .map(|v| (v.text.clone(), v.accent_bgr, v.meter))
-            })
-            .unwrap_or_else(|| ("LocalWhisper Ready".into(), COLOR_EMERALD, -1.0));
-
-        unsafe {
-            let bg_brush = CreateSolidBrush(COLORREF(0x001C1614)); // RGB(20, 22, 28)
-            let border_pen = CreatePen(PS_SOLID, 2, COLORREF(accent));
-            let old_b = SelectObject(hdc, bg_brush);
-            let old_p = SelectObject(hdc, border_pen);
-            let _ = RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 20, 20);
-
-            let dot_brush = CreateSolidBrush(COLORREF(accent));
-            let _ = SelectObject(hdc, dot_brush);
-            let cy = (rc.top + rc.bottom) / 2;
-            let _ = Ellipse(hdc, 14, cy - 5, 24, cy + 5);
-
-            // 5-bar waveform meter when active
-            if meter >= 0.0 {
-                let weights = [0.45f32, 0.85, 1.0, 0.75, 0.40];
-                let mx = rc.right - 140;
-                for (i, w) in weights.iter().enumerate() {
-                    let h = ((4.0 + meter * w * 14.0).round() as i32).max(4);
-                    let x = mx + (i as i32) * 6;
-                    let _ = RoundRect(hdc, x, cy - h / 2, x + 3, cy + h / 2, 2, 2);
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_RBUTTONUP if !is_caption_win => {
+            let tray_raw = TRAY_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
+            if tray_raw != 0 {
+                show_tray_context_menu(HWND(tray_raw as *mut core::ffi::c_void));
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDBLCLK if !is_caption_win => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            // Double-clicking the drag area resets HUD cleanly to top-center
+            if hit_hud_button(x, y, rc) < 0 {
+                let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+                let rx = (screen_w - PILL_W) / 2;
+                let ry = 18;
+                move_hud_and_caption(rx, ry);
+                if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
+                    if let Ok(mut st) = state.lock() {
+                        st.config.hud_x = None;
+                        st.config.hud_y = None;
+                        let dir = st.data_dir.clone();
+                        save_config_local(&mut st.config, &dir);
+                        st.logs.log_daemon("HUD_POS_RESET");
+                    }
                 }
             }
-
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(0x00FAF5F2));
-            let mut trc = RECT {
-                left: 32,
-                top: rc.top,
-                right: rc.right - 16,
-                bottom: rc.bottom,
-            };
-            let mut wide = wide_z(&text);
-            DrawTextW(hdc, &mut wide, &mut trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-            SelectObject(hdc, old_b);
-            SelectObject(hdc, old_p);
-            let _ = DeleteObject(dot_brush);
-            let _ = DeleteObject(border_pen);
-            let _ = DeleteObject(bg_brush);
-            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
         }
-        return LRESULT(0);
+        WM_LBUTTONDOWN if !is_caption_win => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            if hit_hud_button(x, y, rc) < 0 {
+                let mut pt = POINT::default();
+                let mut wrc = RECT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = GetWindowRect(hwnd, &mut wrc);
+                    SetCapture(hwnd);
+                }
+                if let Ok(mut d) = HUD_DRAG.lock() {
+                    d.dragging = true;
+                    d.offset_x = pt.x - wrc.left;
+                    d.offset_y = pt.y - wrc.top;
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE if !is_caption_win => {
+            let drag_info = HUD_DRAG
+                .lock()
+                .ok()
+                .and_then(|d| if d.dragging { Some((d.offset_x, d.offset_y)) } else { None });
+            if let Some((ox, oy)) = drag_info {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                move_hud_and_caption(pt.x - ox, pt.y - oy);
+                return LRESULT(0);
+            }
+
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            let hit = hit_hud_button(x, y, rc);
+            if HUD_HOVER_BTN.swap(hit, Ordering::Relaxed) != hit {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE_MSG if !is_caption_win => {
+            if HUD_HOVER_BTN.swap(-1, Ordering::Relaxed) != -1 {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP if !is_caption_win => {
+            let was_dragging = HUD_DRAG
+                .lock()
+                .map(|mut d| {
+                    let was = d.dragging;
+                    d.dragging = false;
+                    was
+                })
+                .unwrap_or(false);
+            if was_dragging {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                let mut wrc = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(hwnd, &mut wrc);
+                }
+                if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
+                    if let Ok(mut st) = state.lock() {
+                        st.config.hud_x = Some(wrc.left);
+                        st.config.hud_y = Some(wrc.top);
+                        let dir = st.data_dir.clone();
+                        save_config_local(&mut st.config, &dir);
+                        st.logs.log_daemon(&format!("HUD_MOVED x={} y={}", wrc.left, wrc.top));
+                    }
+                }
+                return LRESULT(0);
+            }
+
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            match hit_hud_button(x, y, rc) {
+                3 => {
+                    let tray_raw = TRAY_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
+                    if tray_raw != 0 {
+                        show_tray_context_menu(HWND(tray_raw as *mut core::ffi::c_void));
+                    }
+                }
+                0 => {
+                    let tray_raw = TRAY_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
+                    if tray_raw != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(tray_raw as *mut core::ffi::c_void),
+                                WM_COMMAND,
+                                WPARAM(CMD_STATS),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+                1 => {
+                    let badges = TRAY_STATE.lock().ok().and_then(|g| g.clone()).and_then(|state| {
+                        state.lock().ok().map(|mut st| {
+                            st.config.language_mode = match st.config.language_mode.as_str() {
+                                "hinglish_auto" => "en",
+                                "en" => "hi",
+                                "hi" => "auto_utterance",
+                                _ => "hinglish_auto",
+                            }
+                            .into();
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                            st.logs.log_daemon(&format!(
+                                "HUD_CLICK target=lang_mode next={}",
+                                st.config.language_mode
+                            ));
+                            (st.config.language_mode.clone(), st.config.hindi_script.clone())
+                        })
+                    });
+                    if let Some((lang, script)) = badges {
+                        current_hud().sync_badges(&lang, &script, 0);
+                    }
+                }
+                2 => {
+                    let badges = TRAY_STATE.lock().ok().and_then(|g| g.clone()).and_then(|state| {
+                        state.lock().ok().map(|mut st| {
+                            st.config.hindi_script = if st.config.hindi_script == "devanagari" {
+                                "latin"
+                            } else {
+                                "devanagari"
+                            }
+                            .into();
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                            st.logs.log_daemon(&format!(
+                                "HUD_CLICK target=hindi_script next={}",
+                                st.config.hindi_script
+                            ));
+                            (st.config.language_mode.clone(), st.config.hindi_script.clone())
+                        })
+                    });
+                    if let Some((lang, script)) = badges {
+                        current_hud().sync_badges(&lang, &script, 0);
+                    }
+                }
+                _ => {}
+            }
+            return LRESULT(0);
+        }
+        WM_PAINT => {
+            // Double-buffered off-screen rendering + zero AppState lock = 0% flicker and 0% deadlock
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            let w = (rc.right - rc.left).max(1);
+            let h = (rc.bottom - rc.top).max(1);
+
+            let (text, accent, meter, caption, lang_lbl, script_lbl, last_ms) = HUD_VISUAL
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.as_ref().map(|v| {
+                        (
+                            v.text.clone(),
+                            v.accent_bgr,
+                            v.meter,
+                            v.caption.clone(),
+                            v.lang_badge,
+                            v.script_badge,
+                            v.last_infer_ms,
+                        )
+                    })
+                })
+                .unwrap_or_else(|| {
+                    (
+                        "LocalWhisper Ready  (Win+D)".into(),
+                        COLOR_EMERALD,
+                        -1.0,
+                        String::new(),
+                        "HINGLISH",
+                        "LAT",
+                        0,
+                    )
+                });
+            let hover_btn = HUD_HOVER_BTN.load(Ordering::Relaxed);
+
+            unsafe {
+                let mem_dc = CreateCompatibleDC(hdc);
+                let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+                let old_bmp = SelectObject(mem_dc, mem_bmp);
+
+                // Frosted dark glass base (#10151E)
+                let bg_brush = CreateSolidBrush(COLORREF(0x001E1510));
+                FillRect(mem_dc, &rc, bg_brush);
+
+                // Subtle upper-half glass sheen (#161E2B)
+                let sheen_rc = RECT { left: 0, top: 0, right: w, bottom: h / 2 };
+                let sheen_brush = CreateSolidBrush(COLORREF(0x002B1E16));
+                FillRect(mem_dc, &sheen_rc, sheen_brush);
+
+                // Outer glowing accent border matching the window's rounded region
+                let border_pen = CreatePen(PS_SOLID, 2, COLORREF(accent));
+                let old_p = SelectObject(mem_dc, border_pen);
+                let old_b = SelectObject(mem_dc, bg_brush);
+                let radius = if is_caption_win { 18 } else { 24 };
+                let _ = RoundRect(mem_dc, 1, 1, w - 1, h - 1, radius, radius);
+
+                // Restore inner upper-half glass sheen cleanly inside the border
+                let inner_sheen = RECT { left: 8, top: 2, right: w - 8, bottom: h / 2 };
+                FillRect(mem_dc, &inner_sheen, sheen_brush);
+
+                // Top specular glass highlight line
+                let spec_pen = CreatePen(PS_SOLID, 1, COLORREF(0x006C5846));
+                SelectObject(mem_dc, spec_pen);
+                let _ = MoveToEx(mem_dc, 18, 2, None);
+                let _ = LineTo(mem_dc, w - 18, 2);
+
+                SetBkMode(mem_dc, TRANSPARENT);
+                let f_status = make_hud_font(14, FW_SEMIBOLD.0 as i32);
+                let f_pill = make_hud_font(12, FW_SEMIBOLD.0 as i32);
+                let f_cap = make_hud_font(14, FW_NORMAL.0 as i32);
+                let old_font = SelectObject(mem_dc, if is_caption_win { f_cap } else { f_status });
+
+                if is_caption_win {
+                    SetTextColor(mem_dc, COLORREF(0x00FAF5F2));
+                    let mut trc = RECT {
+                        left: 18,
+                        top: 4,
+                        right: w - 18,
+                        bottom: h - 4,
+                    };
+                    let mut wide = wide_z(&caption);
+                    DrawTextW(
+                        mem_dc,
+                        &mut wide,
+                        &mut trc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                } else {
+                    let cy = h / 2;
+
+                    // Subtle 6-dot drag grip on the left (visual affordance for dragging)
+                    let grip_brush = CreateSolidBrush(COLORREF(0x0078685A));
+                    let grip_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0078685A));
+                    SelectObject(mem_dc, grip_brush);
+                    SelectObject(mem_dc, grip_pen);
+                    for gx in [13, 18] {
+                        for gy in [cy - 6, cy, cy + 6] {
+                            let _ = Ellipse(mem_dc, gx - 1, gy - 1, gx + 2, gy + 2);
+                        }
+                    }
+                    let _ = DeleteObject(grip_pen);
+                    let _ = DeleteObject(grip_brush);
+
+                    // Glowing status indicator dot
+                    let dot_brush = CreateSolidBrush(COLORREF(accent));
+                    let dot_pen = CreatePen(PS_SOLID, 1, COLORREF(accent));
+                    SelectObject(mem_dc, dot_brush);
+                    SelectObject(mem_dc, dot_pen);
+                    let _ = Ellipse(mem_dc, 27, cy - 5, 37, cy + 5);
+
+                    // Status text with generous room and ellipsis protection
+                    SetTextColor(mem_dc, COLORREF(0x00FAF5F2));
+                    let mut trc = RECT {
+                        left: 45,
+                        top: 0,
+                        right: w - 392,
+                        bottom: h,
+                    };
+                    let mut wide = wide_z(&text);
+                    DrawTextW(
+                        mem_dc,
+                        &mut wide,
+                        &mut trc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+
+                    // Smooth 5-bar waveform meter with clean breathing room before the pills
+                    if meter >= 0.0 {
+                        let weights = [0.45f32, 0.85, 1.0, 0.75, 0.40];
+                        let mx = w - 380;
+                        SelectObject(mem_dc, dot_brush);
+                        SelectObject(mem_dc, dot_pen);
+                        for (i, wt) in weights.iter().enumerate() {
+                            let bh = ((5.0 + meter * wt * 18.0).round() as i32).max(5);
+                            let bx = mx + (i as i32) * 6;
+                            let _ = RoundRect(mem_dc, bx, cy - bh / 2, bx + 3, cy + bh / 2, 2, 2);
+                        }
+                    }
+
+                    // 4 balanced, hover-reactive glass pills on the right
+                    SelectObject(mem_dc, f_pill);
+                    let (mut stats_rc, mut lang_rc, mut script_rc, mut menu_rc) =
+                        hud_button_rects(rc);
+
+                    // 0: Emerald-tinted Offline / Latency pill
+                    let stats_fill = if hover_btn == 0 { 0x0030481B } else { 0x00223514 };
+                    let stats_brush = CreateSolidBrush(COLORREF(stats_fill));
+                    let stats_pen = CreatePen(PS_SOLID, 1, COLORREF(COLOR_EMERALD));
+                    SelectObject(mem_dc, stats_brush);
+                    SelectObject(mem_dc, stats_pen);
+                    let _ = RoundRect(
+                        mem_dc,
+                        stats_rc.left,
+                        stats_rc.top,
+                        stats_rc.right,
+                        stats_rc.bottom,
+                        12,
+                        12,
+                    );
+                    let stats_lbl = if last_ms > 0 {
+                        format!("OFF · {last_ms}ms")
+                    } else {
+                        "OFFLINE".to_string()
+                    };
+                    let mut sw = wide_z(&stats_lbl);
+                    SetTextColor(mem_dc, COLORREF(0x0099D334));
+                    DrawTextW(mem_dc, &mut sw, &mut stats_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    let _ = DeleteObject(stats_pen);
+                    let _ = DeleteObject(stats_brush);
+
+                    // 1..3: Language, Script, Menu glass pills with hover glow
+                    for (idx, (r, lbl)) in [
+                        (&mut lang_rc, lang_lbl),
+                        (&mut script_rc, script_lbl),
+                        (&mut menu_rc, "Menu ▾"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let hovered = hover_btn == (idx as i32 + 1);
+                        let fill = if hovered { 0x003C2F24 } else { 0x002A2018 };
+                        let stroke = if hovered { COLOR_SKY } else { 0x005C4B3E };
+                        let br = CreateSolidBrush(COLORREF(fill));
+                        let pn = CreatePen(PS_SOLID, 1, COLORREF(stroke));
+                        SelectObject(mem_dc, br);
+                        SelectObject(mem_dc, pn);
+                        let _ = RoundRect(mem_dc, r.left, r.top, r.right, r.bottom, 12, 12);
+                        SetTextColor(mem_dc, COLORREF(if hovered { 0x00FFFFFF } else { 0x00F2ECE6 }));
+                        let mut bw = wide_z(lbl);
+                        DrawTextW(mem_dc, &mut bw, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        let _ = DeleteObject(pn);
+                        let _ = DeleteObject(br);
+                    }
+
+                    let _ = DeleteObject(dot_pen);
+                    let _ = DeleteObject(dot_brush);
+                }
+
+                // Atomic single-pass blit to screen (0% flicker)
+                let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+
+                SelectObject(mem_dc, old_font);
+                SelectObject(mem_dc, old_b);
+                SelectObject(mem_dc, old_p);
+                SelectObject(mem_dc, old_bmp);
+                let _ = DeleteObject(f_status);
+                let _ = DeleteObject(f_pill);
+                let _ = DeleteObject(f_cap);
+                let _ = DeleteObject(spec_pen);
+                let _ = DeleteObject(border_pen);
+                let _ = DeleteObject(sheen_brush);
+                let _ = DeleteObject(bg_brush);
+                let _ = DeleteObject(mem_bmp);
+                let _ = DeleteDC(mem_dc);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            return LRESULT(0);
+        }
+        _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }

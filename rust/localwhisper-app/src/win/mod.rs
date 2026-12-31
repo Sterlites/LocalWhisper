@@ -2,6 +2,7 @@ pub mod audio;
 pub mod coexistence;
 pub mod delivery;
 pub mod hotkey;
+pub mod glass_menu;
 pub mod ui;
 
 use crate::embedded;
@@ -53,7 +54,7 @@ pub struct AppState {
     pub formatter: OfflinePromptFormatter,
     pub logs: PrivacyLogManager,
     pub telemetry: LocalTelemetryEngine,
-    pub recorder: audio::WaveRecorder,
+    pub recorder: Arc<Mutex<audio::WaveRecorder>>,
     pub engine: Option<Arc<RuntimeEngine>>,
     pub paused: bool,
     pub recording: bool,
@@ -143,10 +144,20 @@ pub fn run() {
     let logs = PrivacyLogManager::new(&data_dir);
     logs.purge_transient_logs();
     logs.log_daemon(&format!(
-        "STARTUP version={} tinyasr_api=v{}",
+        "STARTUP version={} build={} sha={} tinyasr_api=v{} data_dir={} lang_mode={} hindi_script={} live_mode={} live_lang={} beam={} threads={}",
         embedded::APP_VERSION,
-        crate::tinyasr_ffi::api_version()
+        embedded::BUILD_NUMBER,
+        embedded::BUILD_SHA,
+        crate::tinyasr_ffi::api_version(),
+        data_dir.display(),
+        cfg.language_mode,
+        cfg.hindi_script,
+        cfg.asr.live_mode,
+        cfg.asr.live_language,
+        cfg.asr.beam_size,
+        cfg.asr.num_threads,
     ));
+    let model_t0 = Instant::now();
 
     // Startup coexistence check with GroqWhisper
     let mut start_standby = false;
@@ -220,7 +231,12 @@ pub fn run() {
                 );
                 match (en, lid) {
                     (Ok(en_pack), Ok(lid)) => {
-                        logs.log_daemon("MODELS_WARM ok=true source=embedded_memory");
+                        logs.log_daemon(&format!(
+                            "MODELS_WARM ok=true source=embedded_memory en=true hi={} lid=true load_ms={} ram_mb={:.0}",
+                            hi.is_some(),
+                            model_t0.elapsed().as_millis(),
+                            current_process_ram_mb(),
+                        ));
                         Some(Arc::new(RuntimeEngine {
                             en_pack,
                             hi_pack: hi,
@@ -258,8 +274,16 @@ pub fn run() {
     let formatter = load_formatter(&data_dir);
     let mut recorder = audio::WaveRecorder::new(cfg.audio.preroll_ms as usize);
     if cfg.audio.always_warm_mic && !start_standby {
-        let _ = recorder.set_keep_warm(true);
+        match recorder.set_keep_warm(true) {
+            Ok(()) => logs.log_daemon(&format!(
+                "MIC_WARM ok=true device=\"{}\" preroll_ms={}",
+                recorder.device_name(),
+                cfg.audio.preroll_ms
+            )),
+            Err(e) => logs.log_daemon(&format!("MIC_WARM ok=false err={e}")),
+        }
     }
+    let recorder = Arc::new(Mutex::new(recorder));
 
     let state = Arc::new(Mutex::new(AppState {
         data_dir,
@@ -288,8 +312,11 @@ pub fn run() {
     ui::run_tray_loop(state.clone(), running.clone());
 
     // Clean shutdown
-    if let Ok(mut st) = state.lock() {
-        st.recorder.stop_all();
+    if let Ok(st) = state.lock() {
+        let rec = st.recorder.clone();
+        if let Ok(mut r) = rec.lock() {
+            r.stop_all();
+        }
         st.logs.log_daemon("SHUTDOWN clean");
         st.logs.purge_transient_logs();
     }
@@ -317,9 +344,9 @@ pub fn start_recording_session(
     st.live_focus_lost = false;
 
     // Optional live streaming worker (preview or commit_type, auto-downgrading commit_type to preview in prompt mode)
-    let raw_live_mode = st.config.asr.live_mode.as_str();
+    let raw_live_mode = st.config.asr.live_mode.clone();
     let effective_live = if prompt_mode && raw_live_mode == "commit_type" {
-        "preview"
+        "preview".to_string()
     } else {
         raw_live_mode
     };
@@ -444,22 +471,36 @@ pub fn start_recording_session(
         }
     }
 
-    if let Err(e) = st.recorder.start_recording(live_tx_opt) {
-        st.last_error = Some(e.clone());
-        st.logs.log_daemon(&format!("MIC_START_ERR {e}"));
-        hud.show_status("Mic open failed (see Diagnostics)", ui::COLOR_RED, -1.0);
-        return false;
-    }
-
+    let rec_arc = st.recorder.clone();
     st.recording = true;
     st.prompt_mode = prompt_mode;
     st.rec_start = Some(Instant::now());
+    st.logs.log_daemon(&format!(
+        "REC_START prompt={} lang_mode={} script={} live_mode={}",
+        prompt_mode, st.config.language_mode, st.config.hindi_script, effective_live
+    ));
+    drop(st);
+
+    let rec_res = rec_arc
+        .lock()
+        .map_err(|_| "Recorder lock poisoned".to_string())
+        .and_then(|mut r| r.start_recording(live_tx_opt));
+
+    if let Err(e) = rec_res {
+        if let Ok(mut st) = state.lock() {
+            st.recording = false;
+            st.last_error = Some(e.clone());
+            st.logs.log_daemon(&format!("MIC_START_ERR {e}"));
+        }
+        hud.show_status("Mic open failed (see Diagnostics)", ui::COLOR_RED, -1.0);
+        return false;
+    }
     true
 }
 
 pub fn handle_stop_and_transcribe(state: Arc<Mutex<AppState>>, hud: &ui::HudController) {
     let (
-        pcm,
+        rec_arc,
         prompt_mode,
         cfg,
         glossary,
@@ -478,14 +519,11 @@ pub fn handle_stop_and_transcribe(state: Arc<Mutex<AppState>>, hud: &ui::HudCont
         st.recording = false;
         let pm = st.prompt_mode;
         st.prompt_mode = false;
-        let save_wav = st.config.audio.save_last_wav;
-        let data_dir_copy = st.data_dir.clone();
-        let pcm = st.recorder.stop_recording(save_wav, &data_dir_copy);
         let worker = st.live_worker.take();
         let n_vk = HotkeySpec::parse(&st.config.hotkey_normal).vk_code;
         let p_vk = HotkeySpec::parse(&st.config.hotkey_prompt).vk_code;
         (
-            pcm,
+            st.recorder.clone(),
             pm,
             st.config.clone(),
             st.glossary.clone(),
@@ -498,6 +536,24 @@ pub fn handle_stop_and_transcribe(state: Arc<Mutex<AppState>>, hud: &ui::HudCont
             worker,
         )
     };
+
+    let capture = match rec_arc.lock() {
+        Ok(mut r) => r.stop_recording(cfg.audio.save_last_wav, &data_dir),
+        Err(_) => audio::CaptureResult {
+            pcm: Vec::new(),
+            audio_sec: 0.0,
+            raw_peak_db: -96.0,
+            applied_gain: 1.0,
+            preroll_ms: 0,
+        },
+    };
+    let pcm = capture.pcm;
+    if let Ok(st) = state.lock() {
+        st.logs.log_daemon(&format!(
+            "REC_STOP audio={:.2}s peak={:.1}dB gain={:.2}x preroll={}ms samples={}",
+            capture.audio_sec, capture.raw_peak_db, capture.applied_gain, capture.preroll_ms, pcm.len()
+        ));
+    }
 
     if let Some(handle) = live_worker {
         let _ = handle.join();
@@ -577,15 +633,34 @@ pub fn handle_stop_and_transcribe(state: Arc<Mutex<AppState>>, hud: &ui::HudCont
         st.last_output = final_text.clone();
         st.telemetry
             .record(outcome.inference_ms, outcome.audio_sec, &final_text);
+        let delivery_mode = if skip_final_paste {
+            "live_commit"
+        } else if cfg.delivery.use_ghost_paste {
+            "ghost_paste"
+        } else {
+            "send_input"
+        };
+        let ram_mb = current_process_ram_mb();
         // Privacy invariant: NEVER log spoken text to daemon.log or perf.log.
         st.logs.log_perf(&format!(
-            "audio={:.2}s infer={}ms rtf={:.2}x lang={} clauses={} chars={}",
+            "audio={:.2}s peak={:.1}dB gain={:.2}x preroll={}ms infer={}ms rtf={:.2}x mode={} script={} lang={} clauses={} chars={} delivery={} ram={:.0}MB",
             outcome.audio_sec,
+            capture.raw_peak_db,
+            capture.applied_gain,
+            capture.preroll_ms,
             outcome.inference_ms,
             outcome.real_time_factor(),
+            cfg.language_mode,
+            cfg.hindi_script,
             outcome.language_summary,
             outcome.clause_count,
-            final_text.len()
+            final_text.len(),
+            delivery_mode,
+            ram_mb,
+        ));
+        st.logs.log_daemon(&format!(
+            "TRANSCRIBE_DONE infer_ms={} lang={} clauses={} chars={} delivery={}",
+            outcome.inference_ms, outcome.language_summary, outcome.clause_count, final_text.len(), delivery_mode
         ));
     }
 
@@ -593,6 +668,7 @@ pub fn handle_stop_and_transcribe(state: Arc<Mutex<AppState>>, hud: &ui::HudCont
         hud_label = notice;
         hud_color = ui::COLOR_AMBER;
     }
+    hud.sync_badges(&cfg.language_mode, &cfg.hindi_script, outcome.inference_ms);
     hud.show_status(
         &format!("{hud_label} ({} ms)", outcome.inference_ms),
         hud_color,
