@@ -96,6 +96,11 @@ pub fn resolve_data_dir() -> PathBuf {
     AppRootResolver::resolve_writable_data_dir(&exe_dir, lad.as_deref())
 }
 
+pub fn load_config(data_dir: &Path) -> AppConfig {
+    let local_json = fs::read_to_string(data_dir.join("config.local.json")).ok();
+    AppConfig::load_from_strings(embedded::DEFAULT_CONFIG_JSON, local_json.as_deref())
+}
+
 pub fn load_glossary(data_dir: &Path) -> GlossaryEngine {
     let custom = data_dir.join("glossary.txt");
     if custom.is_file() {
