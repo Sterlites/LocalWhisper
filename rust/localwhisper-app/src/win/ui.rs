@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
     CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse,
     EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode,
     SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
+    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
     FW_NORMAL, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -109,6 +109,7 @@ pub(crate) const CMD_DIAG_VERIFY: usize = 1071;
 pub(crate) const CMD_DIAG_OPEN_LOG: usize = 1072;
 pub(crate) const CMD_DIAG_OPEN_DIR: usize = 1073;
 pub(crate) const CMD_DIAG_CLEAR_LOGS: usize = 1074;
+pub(crate) const CMD_CHECK_UPDATE: usize = 1090;
 pub(crate) const CMD_EXIT: usize = 1099;
 
 fn wide_z(s: &str) -> Vec<u16> {
@@ -1264,6 +1265,7 @@ All Valid: {}
                             );
                         }
                     }
+                    CMD_CHECK_UPDATE => { crate::win::updater::trigger_self_update(hwnd, &state); }
                     CMD_EXIT => { crate::win::glass_menu::hide_glass_menu(); unsafe { PostQuitMessage(0) }; },
                     _ => {}
                 }
@@ -1614,7 +1616,7 @@ unsafe extern "system" fn hud_wnd_proc(
                         mem_dc,
                         &mut wide,
                         &mut trc,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
                 } else {
                     let cy = h / 2;
@@ -1652,7 +1654,7 @@ unsafe extern "system" fn hud_wnd_proc(
                         mem_dc,
                         &mut wide,
                         &mut trc,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
 
                     // Smooth 5-bar waveform meter with clean breathing room before the pills
@@ -1695,7 +1697,7 @@ unsafe extern "system" fn hud_wnd_proc(
                     };
                     let mut sw = wide_z(&stats_lbl);
                     SetTextColor(mem_dc, COLORREF(0x0099D334));
-                    DrawTextW(mem_dc, &mut sw, &mut stats_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    DrawTextW(mem_dc, &mut sw, &mut stats_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                     let _ = DeleteObject(stats_pen);
                     let _ = DeleteObject(stats_brush);
 
@@ -1718,7 +1720,7 @@ unsafe extern "system" fn hud_wnd_proc(
                         let _ = RoundRect(mem_dc, r.left, r.top, r.right, r.bottom, 12, 12);
                         SetTextColor(mem_dc, COLORREF(if hovered { 0x00FFFFFF } else { 0x00F2ECE6 }));
                         let mut bw = wide_z(lbl);
-                        DrawTextW(mem_dc, &mut bw, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        DrawTextW(mem_dc, &mut bw, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                         let _ = DeleteObject(pn);
                         let _ = DeleteObject(br);
                     }

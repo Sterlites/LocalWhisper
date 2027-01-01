@@ -1,7 +1,7 @@
 use crate::embedded;
 use crate::win::ui::{
     is_hud_pinned, COLOR_AMBER, COLOR_EMERALD, COLOR_PURPLE, COLOR_RED, COLOR_SKY,
-    CMD_COEXIST_CHECK, CMD_COPY_LAST_OUT, CMD_DIAG_OPEN_DIR, CMD_DIAG_OPEN_LOG,
+    CMD_CHECK_UPDATE, CMD_COEXIST_CHECK, CMD_COPY_LAST_OUT, CMD_DIAG_OPEN_DIR, CMD_DIAG_OPEN_LOG,
     CMD_DICTATE_NORMAL, CMD_DICTATE_PROMPT, CMD_EXIT, CMD_LANG_AUTO, CMD_LANG_EN,
     CMD_LANG_HI, CMD_LANG_HINGLISH, CMD_LIVE_COMMIT, CMD_LIVE_OFF, CMD_LIVE_PREVIEW,
     CMD_OPEN_CONFIG, CMD_PAUSE, CMD_PIN_HUD, CMD_RELOAD_CONFIG, CMD_SCRIPT_DEV,
@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
     FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode, SetTextColor,
     SetWindowRgn, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HFONT,
+    DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HFONT,
     OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -33,8 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
-const MENU_W: i32 = 356;
-const MENU_H: i32 = 528;
+const MENU_W: i32 = 376;
+const MENU_H: i32 = 564;
 
 static MENU_HWND: Mutex<isize> = Mutex::new(0);
 static MENU_TRAY_HWND: Mutex<isize> = Mutex::new(0);
@@ -294,6 +294,17 @@ fn build_menu_layout(snap: &MenuSnapshot) -> Vec<MenuItemDef> {
             close_on_click: true,
         });
     }
+
+    // 7. SoTA One-Click Verified Self-Updater bar (y = 522..552)
+    items.push(MenuItemDef {
+        rect: RECT { left: pad, top: 522, right: MENU_W - pad, bottom: 552 },
+        label: "↻ Check & Update to Latest (SHA-256 Verified)".into(),
+        cmd: CMD_CHECK_UPDATE,
+        active: false,
+        accent_bgr: COLOR_EMERALD,
+        kind: ItemKind::PrimaryAction,
+        close_on_click: true,
+    });
 
     items
 }
@@ -569,13 +580,13 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                 SetTextColor(mem_dc, COLORREF(0x00FAF5F2));
                 let mut h_rc = RECT { left: 16, top: 6, right: 224, bottom: 26 };
                 let mut title_w = wide_z("LocalWhisper");
-                DrawTextW(mem_dc, &mut title_w, &mut h_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(mem_dc, &mut title_w, &mut h_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                 SelectObject(mem_dc, f_sec);
                 SetTextColor(mem_dc, COLORREF(0x00B8A594));
                 let mut sub_rc = RECT { left: 16, top: 26, right: 228, bottom: 42 };
                 let mut sub_w = wide_z(&embedded::version_build_label());
-                DrawTextW(mem_dc, &mut sub_w, &mut sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(mem_dc, &mut sub_w, &mut sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                 // Right-aligned emerald "0 B External" glass pill
                 let badge_brush = CreateSolidBrush(COLORREF(0x00243514));
@@ -587,7 +598,7 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                 SetTextColor(mem_dc, COLORREF(0x0099D334));
                 let mut b_rc = RECT { left: w - 122, top: 13, right: w - 14, bottom: 35 };
                 let mut b_w = wide_z("● 0 B External");
-                DrawTextW(mem_dc, &mut b_w, &mut b_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(mem_dc, &mut b_w, &mut b_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                 // Section headings
                 SelectObject(mem_dc, f_sec);
@@ -600,7 +611,7 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                 ] {
                     let mut s_rc = RECT { left: 16, top: y, right: w - 16, bottom: y + 16 };
                     let mut sw = wide_z(title);
-                    DrawTextW(mem_dc, &mut sw, &mut s_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    DrawTextW(mem_dc, &mut sw, &mut s_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 }
 
                 // Render interactive items
@@ -666,7 +677,7 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                             bottom: r.bottom,
                         };
                         let mut lw = wide_z(&it.label);
-                        DrawTextW(mem_dc, &mut lw, &mut tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                        DrawTextW(mem_dc, &mut lw, &mut tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                         // Modern ON/OFF pill switch
                         let sw_x0 = r.right - 40;
@@ -705,7 +716,7 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                         );
                         let mut tr = r;
                         let mut lw = wide_z(&it.label);
-                        DrawTextW(mem_dc, &mut lw, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        DrawTextW(mem_dc, &mut lw, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                     }
 
                     let _ = DeleteObject(pn);

@@ -4,6 +4,7 @@ pub mod delivery;
 pub mod hotkey;
 pub mod glass_menu;
 pub mod ui;
+pub mod updater;
 
 use crate::embedded;
 use crate::tinyasr_ffi::{StaticTinyAsrPack, StaticTinyLid};
