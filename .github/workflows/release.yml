@@ -204,8 +204,14 @@ jobs:
     env:
       WINGET_GITHUB_TOKEN: ${{ secrets.WINGET_GITHUB_TOKEN }}
     steps:
+      - name: Check if Sterlites.LocalWhisper exists in winget-pkgs
+        id: check
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/s/Sterlites/LocalWhisper)
+          echo "exists=$([ "$code" = "200" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
       - name: Publish updated manifest to microsoft/winget-pkgs
-        if: env.WINGET_GITHUB_TOKEN != ''
+        if: env.WINGET_GITHUB_TOKEN != '' && steps.check.outputs.exists == 'true'
         uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: Sterlites.LocalWhisper
