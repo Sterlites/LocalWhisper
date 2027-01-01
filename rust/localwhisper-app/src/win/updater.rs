@@ -251,8 +251,12 @@ $form.Add_Paint({
     $accBrush = New-Object System.Drawing.SolidBrush($accent)
     $g.DrawString("$pct%", $fBadge, $accBrush, (New-Object System.Drawing.RectangleF(($w - 86), 72, 66, 20)), $sfR)
 
-    # Detail line
-    $g.DrawString($script:ui.Detail, $fSub, $mutedBrush, (New-Object System.Drawing.RectangleF(20, 91, ($w - 40), 20)))
+    # Detail line (single-line ellipsis so long messages never clip into the progress bar)
+    $sfDetail = New-Object System.Drawing.StringFormat
+    $sfDetail.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
+    $sfDetail.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+    $g.DrawString($script:ui.Detail, $fSub, $mutedBrush, (New-Object System.Drawing.RectangleF(20, 91, ($w - 40), 20)), $sfDetail)
+    $sfDetail.Dispose()
 
     # Smooth rounded gradient progress bar
     $barW = $w - 40
@@ -417,7 +421,18 @@ try {
     Update-UI 3 0.78 'Verifying SHA-256 Integrity…' 'Computing cryptographic SHA-256 digest of downloaded binary…' 'sky'
     $expectedLine = (Get-Content -Path $shaTmp -Raw).Trim()
     $expectedHash = ($expectedLine -split '\s+')[0].Trim().ToUpperInvariant()
-    $actualHash   = (Get-FileHash -Path $newPath -Algorithm SHA256).Hash.ToUpperInvariant()
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $fsHash = [System.IO.File]::OpenRead($newPath)
+        try {
+            $hashBytes = $sha256.ComputeHash($fsHash)
+        } finally {
+            $fsHash.Dispose()
+        }
+    } finally {
+        $sha256.Dispose()
+    }
+    $actualHash = ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToUpperInvariant()
 
     if ([string]::IsNullOrWhiteSpace($expectedHash) -or $actualHash -ne $expectedHash) {
         Write-Log "UPDATE_SHA256_MISMATCH expected=$expectedHash actual=$actualHash"
