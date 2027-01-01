@@ -99,6 +99,8 @@ jobs:
     needs: compute-version
     if: needs.compute-version.outputs.should_release == 'true'
     runs-on: windows-latest
+    env:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
     steps:
       - name: Checkout LocalWhisper
         uses: actions/checkout@v4
@@ -137,7 +139,7 @@ jobs:
           Copy-Item -Force $exe "dist/LocalWhisper.exe"
 
       - name: Upload unsigned artifact for SignPath (when SignPath is configured)
-        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORG_ID != '' }}
+        if: env.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORG_ID != ''
         uses: actions/upload-artifact@v4
         with:
           name: localwhisper-unsigned
@@ -145,7 +147,7 @@ jobs:
           retention-days: 1
 
       - name: Sign LocalWhisper.exe via SignPath Foundation (opt-in when secrets configured)
-        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORG_ID != '' }}
+        if: env.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORG_ID != ''
         uses: signpath/github-action-submit-signing-request@v1
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -158,7 +160,7 @@ jobs:
           output-artifact-directory: dist-signed
 
       - name: Promote signed binary & verify Authenticode signature
-        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORG_ID != '' }}
+        if: env.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORG_ID != ''
         shell: pwsh
         run: |
           $signed = Get-ChildItem -Path dist-signed -Filter LocalWhisper.exe -Recurse | Select-Object -First 1
@@ -197,11 +199,13 @@ jobs:
 
   winget-publish:
     needs: [compute-version, build-and-publish]
-    if: ${{ needs.compute-version.outputs.should_release == 'true' }}
+    if: needs.compute-version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
+    env:
+      WINGET_GITHUB_TOKEN: ${{ secrets.WINGET_GITHUB_TOKEN }}
     steps:
       - name: Publish updated manifest to microsoft/winget-pkgs
-        if: ${{ secrets.WINGET_GITHUB_TOKEN != '' }}
+        if: env.WINGET_GITHUB_TOKEN != ''
         uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: Sterlites.LocalWhisper
