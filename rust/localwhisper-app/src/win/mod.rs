@@ -4,6 +4,7 @@ pub mod delivery;
 pub mod hotkey;
 pub mod glass_canvas;
 pub mod glass_menu;
+pub mod glass_splash;
 pub mod ui;
 pub mod updater;
 
@@ -135,6 +136,7 @@ pub fn run() {
         unsafe {
             let _ = CloseHandle(mutex_handle);
         }
+        glass_splash::show_already_running_toast();
         return;
     }
 
@@ -201,11 +203,35 @@ pub fn run() {
         }
     }
 
+    let first_run_marker = data_dir.join(".first_run_done");
+    let first_run = !first_run_marker.exists();
+    let just_updated = env::args().any(|a| a == "--just-updated");
+    let splash = glass_splash::SplashController::spawn(first_run, just_updated);
+    splash.set_stage(
+        1,
+        0.16,
+        "Verifying Model Integrity",
+        "Checking SHA-256 checksums for 5 embedded offline AI models…",
+    );
+
     // Verify embedded SHA-256 manifest before decompressing models in memory.
     let mut startup_error: Option<String> = None;
     let engine = match embedded::verify_embedded_bundle() {
-        Ok(res) if res.all_valid => match embedded::decompress_all_in_memory() {
+        Ok(res) if res.all_valid => {
+            splash.set_stage(
+                2,
+                0.38,
+                "Unpacking Offline Neural Models",
+                "Decompressing English, Hindi & Hinglish packs directly in RAM…",
+            );
+            match embedded::decompress_all_in_memory() {
             Ok(models) => {
+                splash.set_stage(
+                    3,
+                    0.66,
+                    "Loading Local AI Engine",
+                    "Initializing TinyASR English + Hindi + Language ID + Silero VAD…",
+                );
                 let threads = cfg.asr.num_threads;
                 let en = StaticTinyAsrPack::load_from_memory(
                     "en-ru-uk",
@@ -258,6 +284,7 @@ pub fn run() {
                 logs.log_daemon(&msg);
                 None
             }
+        }
         },
         Ok(res) => {
             let msg = format!("Embedded bundle checksum mismatch: {}", res.summary());
@@ -272,6 +299,12 @@ pub fn run() {
         }
     };
 
+    splash.set_stage(
+        4,
+        0.88,
+        "Warming Microphone & Hotkeys",
+        "Preparing low-latency audio buffer and global Win+D shortcut…",
+    );
     let glossary = load_glossary(&data_dir);
     let formatter = load_formatter(&data_dir);
     let mut recorder = audio::WaveRecorder::new(cfg.audio.preroll_ms as usize);
@@ -309,6 +342,21 @@ pub fn run() {
         last_output: String::new(),
         last_raw: String::new(),
     }));
+
+    let load_ms = model_t0.elapsed().as_millis();
+    if first_run {
+        let _ = fs::write(&first_run_marker, embedded::APP_VERSION);
+    }
+    let hold_ms = if first_run || just_updated { 3600 } else { 1800 };
+    if let Ok(st) = state.lock() {
+        splash.mark_ready(
+            st.last_error.as_deref(),
+            &st.config.hotkey_normal,
+            &st.config.hotkey_prompt,
+            load_ms,
+            Duration::from_millis(hold_ms),
+        );
+    }
 
     let running = Arc::new(AtomicBool::new(true));
     ui::run_tray_loop(state.clone(), running.clone());
