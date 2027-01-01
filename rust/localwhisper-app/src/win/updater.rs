@@ -79,9 +79,18 @@ try {
         exit 1
     }
 
+    $allowedPrefix = 'https://github.com/Sterlites/LocalWhisper/releases/download/'
+    $exeUrl = [string]$exeAsset.browser_download_url
+    $shaUrl = [string]$shaAsset.browser_download_url
+    if (-not $exeUrl.StartsWith($allowedPrefix) -or -not $shaUrl.StartsWith($allowedPrefix)) {
+        Write-Log "UPDATE_ERR untrusted_download_url tag=$latestTag"
+        Show-Box 'LocalWhisper Updater — Blocked' "Refused to download from an unexpected URL outside Sterlites/LocalWhisper Releases." 'Error'
+        exit 1
+    }
+
     Write-Log "UPDATE_DOWNLOADING tag=$latestTag size=$($exeAsset.size)"
-    Invoke-WebRequest -Uri $shaAsset.browser_download_url -OutFile $shaTmp -Headers $headers -UseBasicParsing -TimeoutSec 30
-    Invoke-WebRequest -Uri $exeAsset.browser_download_url -OutFile $newPath -Headers $headers -UseBasicParsing -TimeoutSec 300
+    Invoke-WebRequest -Uri $shaUrl -OutFile $shaTmp -Headers $headers -UseBasicParsing -TimeoutSec 30
+    Invoke-WebRequest -Uri $exeUrl -OutFile $newPath -Headers $headers -UseBasicParsing -TimeoutSec 300
 
     $expectedLine = (Get-Content -Path $shaTmp -Raw).Trim()
     $expectedHash = ($expectedLine -split '\s+')[0].Trim().ToUpperInvariant()
@@ -193,7 +202,11 @@ pub fn trigger_self_update(owner_hwnd: HWND, state: &Arc<Mutex<AppState>>) {
         .unwrap_or_else(|| exe_path.with_file_name("daemon.log"));
 
     let pid = std::process::id();
-    let script_path = std::env::temp_dir().join(format!("localwhisper_updater_{pid}.ps1"));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let script_path = std::env::temp_dir().join(format!("localwhisper_updater_{pid}_{nonce}.ps1"));
     if let Err(e) = fs::write(&script_path, UPDATER_PS1) {
         let msg = format!("Failed to prepare updater script: {e}");
         unsafe {
