@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    GetMessageW, GetSystemMetrics, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassW, IDC_ARROW,
     SetTimer, ShowWindow, TranslateMessage, MA_NOACTIVATE, MSG, SM_CXSCREEN,
     SM_CYSCREEN, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
@@ -208,6 +209,7 @@ fn run_splash_window(state: Arc<Mutex<SplashState>>, closed: Arc<AtomicBool>) {
     let wc = WNDCLASSW {
         lpfnWndProc: Some(splash_wnd_proc),
         hInstance: hinst.into(),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
         lpszClassName: PCWSTR(cls.as_ptr()),
         ..Default::default()
     };
