@@ -6,9 +6,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
-};
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -510,27 +508,6 @@ try {
 "#;
 
 pub fn trigger_self_update(owner_hwnd: HWND, state: &Arc<Mutex<AppState>>) {
-    let prompt = format!(
-        "Current version: {}\n\n\
-         Check GitHub Releases (Sterlites/LocalWhisper) for a newer LocalWhisper.exe?\n\n\
-         • Live glassmorphism progress window for every step\n\
-         • Read-only check against GitHub Releases (zero audio or transcripts ever sent)\n\
-         • Verifies SHA-256 checksum before replacing the EXE\n\
-         • Automatically rolls back if the new binary fails to start",
-        embedded::version_build_label()
-    );
-    let choice = unsafe {
-        MessageBoxW(
-            owner_hwnd,
-            PCWSTR(wide_z(&prompt).as_ptr()),
-            PCWSTR(wide_z("LocalWhisper · Check & Update to Latest").as_ptr()),
-            MB_YESNO | MB_ICONINFORMATION,
-        )
-    };
-    if choice != IDYES {
-        return;
-    }
-
     let Ok(exe_path) = std::env::current_exe() else {
         unsafe {
             let _ = MessageBoxW(
