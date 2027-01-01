@@ -30,9 +30,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect,
-    IsWindowVisible, KillTimer, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
     RegisterClassW, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_DBLCLKS, CW_USEDEFAULT, HICON, HWND_TOPMOST, ICONINFO, IDI_APPLICATION,
+    TranslateMessage, CS_DBLCLKS, CW_USEDEFAULT, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW,
+    IDI_APPLICATION,
     IDNO, IDYES, MA_NOACTIVATE, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
     MB_YESNOCANCEL, MSG, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL,
@@ -455,9 +456,11 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
     let tray_cls = wide_z("LocalWhisperTrayHost");
     let hud_cls = wide_z("LocalWhisperHudPill");
 
+    let arrow_cursor = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
     let wc_tray = WNDCLASSW {
         lpfnWndProc: Some(tray_wnd_proc),
         hInstance: hinst.into(),
+        hCursor: arrow_cursor,
         lpszClassName: PCWSTR(tray_cls.as_ptr()),
         ..Default::default()
     };
@@ -465,6 +468,7 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
         style: CS_DBLCLKS,
         lpfnWndProc: Some(hud_wnd_proc),
         hInstance: hinst.into(),
+        hCursor: arrow_cursor,
         lpszClassName: PCWSTR(hud_cls.as_ptr()),
         ..Default::default()
     };

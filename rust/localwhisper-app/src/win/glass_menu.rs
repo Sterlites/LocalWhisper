@@ -22,10 +22,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, PostMessageW, RegisterClassW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_TOPMOST,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_EX_LAYERED,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, LoadCursorW, PostMessageW,
+    RegisterClassW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SPI_GETWORKAREA, SWP_NOACTIVATE,
+    SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -299,6 +300,7 @@ fn ensure_menu_window() -> HWND {
     let wc = WNDCLASSW {
         lpfnWndProc: Some(glass_menu_wnd_proc),
         hInstance: hinst.into(),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
         lpszClassName: PCWSTR(cls.as_ptr()),
         ..Default::default()
     };
@@ -399,6 +401,21 @@ unsafe extern "system" fn glass_menu_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == 1 {
+                let cur_id = if MENU_HOVER_IDX.load(Ordering::Relaxed) >= 0 {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
+                unsafe {
+                    if let Ok(hcur) = LoadCursorW(None, cur_id) {
+                        SetCursor(hcur);
+                    }
+                }
+                return LRESULT(1);
+            }
+        }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 unsafe {
@@ -434,6 +451,10 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             }
             if MENU_HOVER_IDX.swap(found, Ordering::Relaxed) != found {
                 unsafe {
+                    let cur_id = if found >= 0 { IDC_HAND } else { IDC_ARROW };
+                    if let Ok(hcur) = LoadCursorW(None, cur_id) {
+                        SetCursor(hcur);
+                    }
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
