@@ -13,14 +13,11 @@ use localwhisper_core::hotkey::HotkeySpec;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use crate::win::glass_canvas::{enable_win11_glass, make_ui_font, GlassCanvas, Rgba};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse,
-    EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode,
-    SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
-    FW_NORMAL, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    BeginPaint, CreateBitmap, DeleteObject, EndPaint, InvalidateRect, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -34,9 +31,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect,
     IsWindowVisible, KillTimer, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
+    RegisterClassW, SetTimer, SetWindowPos, ShowWindow,
     TranslateMessage, CS_DBLCLKS, CW_USEDEFAULT, HICON, HWND_TOPMOST, ICONINFO, IDI_APPLICATION,
-    IDNO, IDYES, LWA_ALPHA, MA_NOACTIVATE, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    IDNO, IDYES, MA_NOACTIVATE, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
     MB_YESNOCANCEL, MSG, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL,
     SW_SHOWNOACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
@@ -120,6 +117,8 @@ struct HudVisualState {
     text: String,
     accent_bgr: u32,
     meter: f32,
+    smooth_bars: [f32; 7],
+    pulse_phase: f32,
     caption: String,
     lang_badge: &'static str,
     script_badge: &'static str,
@@ -136,9 +135,9 @@ static HUD_PINNED: AtomicBool = AtomicBool::new(false);
 static HUD_HOVER_BTN: AtomicI32 = AtomicI32::new(-1);
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
-const PILL_W: i32 = 720;
+const PILL_W: i32 = 688;
 const PILL_H: i32 = 48;
-const CAP_W: i32 = 720;
+const CAP_W: i32 = 688;
 const CAP_H: i32 = 54;
 
 struct HudDragState {
@@ -155,28 +154,6 @@ static HUD_DRAG: Mutex<HudDragState> = Mutex::new(HudDragState {
 
 pub(crate) fn is_hud_pinned() -> bool {
     HUD_PINNED.load(Ordering::Relaxed)
-}
-
-fn make_hud_font(height: i32, weight: i32) -> HFONT {
-    let face = wide_z("Segoe UI");
-    unsafe {
-        CreateFontW(
-            -height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-            PCWSTR(face.as_ptr()),
-        )
-    }
 }
 
 fn clamp_hud_pos(x: i32, y: i32) -> (i32, i32) {
@@ -223,18 +200,18 @@ fn move_hud_and_caption(x: i32, y: i32) {
 
 fn lang_badge_label(mode: &str) -> &'static str {
     match mode {
-        "en" => "EN",
-        "hi" => "HI",
-        "auto_utterance" => "AUTO",
-        _ => "HINGLISH",
+        "en" => "English",
+        "hi" => "Hindi",
+        "auto_utterance" => "Auto",
+        _ => "Hinglish",
     }
 }
 
 fn script_badge_label(script: &str) -> &'static str {
     if script.eq_ignore_ascii_case("devanagari") {
-        "DEVA"
+        "Deva"
     } else {
-        "LAT"
+        "Latin"
     }
 }
 
@@ -351,9 +328,11 @@ impl HudController {
                 }
             } else {
                 *guard = Some(HudVisualState {
-                    text: "LocalWhisper Ready  (Win+D)".into(),
+                    text: "LocalWhisper Ready  ·  Win+D".into(),
                     accent_bgr: COLOR_EMERALD,
                     meter: -1.0,
+                    smooth_bars: [0.0; 7],
+                    pulse_phase: 0.0,
                     caption: String::new(),
                     lang_badge,
                     script_badge,
@@ -368,14 +347,40 @@ impl HudController {
 
     pub fn show_status(&self, text: &str, accent_bgr: u32, meter: f32) {
         if let Ok(mut guard) = HUD_VISUAL.lock() {
-            let (cap, lang_badge, script_badge, last_infer_ms) = guard
+            let (cap, lang_badge, script_badge, last_infer_ms, mut bars, mut phase) = guard
                 .as_ref()
-                .map(|g| (g.caption.clone(), g.lang_badge, g.script_badge, g.last_infer_ms))
-                .unwrap_or_else(|| (String::new(), "HINGLISH", "LAT", 0));
+                .map(|g| {
+                    (
+                        g.caption.clone(),
+                        g.lang_badge,
+                        g.script_badge,
+                        g.last_infer_ms,
+                        g.smooth_bars,
+                        g.pulse_phase,
+                    )
+                })
+                .unwrap_or_else(|| (String::new(), "Hinglish", "Latin", 0, [0.0; 7], 0.0));
+
+            phase = (phase + 0.24) % std::f32::consts::TAU;
+            let weights = [0.36f32, 0.68, 0.92, 1.0, 0.88, 0.62, 0.34];
+            for i in 0..7 {
+                let target = if meter >= 0.0 {
+                    let wave = 0.72 + 0.28 * (phase + i as f32 * 0.85).sin();
+                    (meter * weights[i] * wave).clamp(0.06, 1.0)
+                } else {
+                    0.0
+                };
+                // Fast organic attack, silky exponential decay (Siri-style feel)
+                let alpha = if target > bars[i] { 0.44 } else { 0.22 };
+                bars[i] += (target - bars[i]) * alpha;
+            }
+
             *guard = Some(HudVisualState {
                 text: text.to_string(),
                 accent_bgr,
                 meter,
+                smooth_bars: bars,
+                pulse_phase: phase,
                 caption: cap,
                 lang_badge,
                 script_badge,
@@ -533,16 +538,9 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, running: Arc<AtomicBool>) {
     }
     .unwrap_or_default();
 
-    // Frosted glass translucency + crisp rounded window region (eliminates black square corners)
-    unsafe {
-        let _ = SetLayeredWindowAttributes(hud_hwnd, COLORREF(0), 238, LWA_ALPHA);
-        let hud_rgn = CreateRoundRectRgn(0, 0, PILL_W + 1, PILL_H + 1, 24, 24);
-        let _ = SetWindowRgn(hud_hwnd, hud_rgn, true);
-
-        let _ = SetLayeredWindowAttributes(cap_hwnd, COLORREF(0), 234, LWA_ALPHA);
-        let cap_rgn = CreateRoundRectRgn(0, 0, CAP_W + 1, CAP_H + 1, 18, 18);
-        let _ = SetWindowRgn(cap_hwnd, cap_rgn, true);
-    }
+    // Native Windows 11 hardware rounded corners, elevation drop shadow, and Acrylic frosted glass
+    enable_win11_glass(hud_hwnd, 244);
+    enable_win11_glass(cap_hwnd, 240);
 
     if let Ok(mut g) = TRAY_HWND_GLOBAL.lock() {
         *g = tray_hwnd.0 as isize;
@@ -685,7 +683,7 @@ fn trigger_dictation_toggle(hwnd: HWND, prompt_mode: bool) {
             let lbl = if prompt_mode { "TEMPLATE REC  00:00" } else { "REC  00:00" };
             update_tray_icon(hwnd, col, if prompt_mode { "Recording Template..." } else { "Recording..." });
             hud.show_status(lbl, col, 0.1);
-            unsafe { SetTimer(hwnd, TIMER_REC_HUD, 60, None); }
+            unsafe { SetTimer(hwnd, TIMER_REC_HUD, 33, None); }
         } else {
             unsafe { SetTimer(hwnd, TIMER_HIDE_HUD, 2600, None); }
         }
@@ -1282,12 +1280,491 @@ All Valid: {}
 }
 
 fn hud_button_rects(rc: RECT) -> (RECT, RECT, RECT, RECT) {
-    let top = rc.top + 9;
-    let bottom = rc.bottom - 9;
-    let menu_btn = RECT { left: rc.right - 76, top, right: rc.right - 12, bottom };
-    let script_btn = RECT { left: rc.right - 138, top, right: rc.right - 84, bottom };
-    let lang_btn = RECT { left: rc.right - 228, top, right: rc.right - 146, bottom };
-    let stats_btn = RECT { left: rc.right - 340, top, right: rc.right - 236, bottom };
+    let top = rc.top + 10;
+    let bottom = rc.bottom - 10;
+    let menu_btn = RECT { left: rc.right - 74, top, right: rc.right - 12, bottom };
+    let script_btn = RECT { left: rc.right - 134, top, right: rc.right - 80, bottom };
+    let lang_btn = RECT { left: rc.right - 208, top, right: rc.right - 140, bottom };
+    let stats_btn = RECT { left: rc.right - 302, top, right: rc.right - 214, bottom };
+    (stats_btn, lang_btn, script_btn, menu_btn)
+}
+
+fn pt_in_rect(x: i32, y: i32, r: RECT) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+fn hit_hud_button(x: i32, y: i32, rc: RECT) -> i32 {
+    let (stats_btn, lang_btn, script_btn, menu_btn) = hud_button_rects(rc);
+    if pt_in_rect(x, y, stats_btn) {
+        0
+    } else if pt_in_rect(x, y, lang_btn) {
+        1
+    } else if pt_in_rect(x, y, script_btn) {
+        2
+    } else if pt_in_rect(x, y, menu_btn) {
+        3
+    } else {
+        -1
+    }
+}
+
+unsafe extern "system" fn hud_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let cap_raw = CAP_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
+    let is_caption_win = hwnd.0 as isize == cap_raw && cap_raw != 0;
+
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_RBUTTONUP if !is_caption_win => {
+            let tray_raw = TRAY_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
+            if tray_raw != 0 {
+                show_tray_context_menu(HWND(tray_raw as *mut core::ffi::c_void));
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDBLCLK if !is_caption_win => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            // Double-clicking the drag area resets HUD cleanly to top-center
+            if hit_hud_button(x, y, rc) < 0 {
+                let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+                let rx = (screen_w - PILL_W) / 2;
+                let ry = 18;
+                move_hud_and_caption(rx, ry);
+                if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
+                    if let Ok(mut st) = state.lock() {
+                        st.config.hud_x = None;
+                        st.config.hud_y = None;
+                        let dir = st.data_dir.clone();
+                        save_config_local(&mut st.config, &dir);
+                        st.logs.log_daemon("HUD_POS_RESET");
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN if !is_caption_win => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            if hit_hud_button(x, y, rc) < 0 {
+                let mut pt = POINT::default();
+                let mut wrc = RECT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = GetWindowRect(hwnd, &mut wrc);
+                    SetCapture(hwnd);
+                }
+                if let Ok(mut d) = HUD_DRAG.lock() {
+                    d.dragging = true;
+                    d.offset_x = pt.x - wrc.left;
+                    d.offset_y = pt.y - wrc.top;
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE if !is_caption_win => {
+            let drag_info = HUD_DRAG
+                .lock()
+                .ok()
+                .and_then(|d| if d.dragging { Some((d.offset_x, d.offset_y)) } else { None });
+            if let Some((ox, oy)) = drag_info {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                move_hud_and_caption(pt.x - ox, pt.y - oy);
+                return LRESULT(0);
+            }
+
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            let hit = hit_hud_button(x, y, rc);
+            if HUD_HOVER_BTN.swap(hit, Ordering::Relaxed) != hit {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE_MSG if !is_caption_win => {
+            if HUD_HOVER_BTN.swap(-1, Ordering::Relaxed) != -1 {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP if !is_caption_win => {
+            let was_dragging = HUD_DRAG
+                .lock()
+                .map(|mut d| {
+                    let was = d.dragging;
+                    d.dragging = false;
+                    was
+                })
+                .unwrap_or(false);
+            if was_dragging {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                let mut wrc = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(hwnd, &mut wrc);
+                }
+                if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
+                    if let Ok(mut st) = state.lock() {
+                        st.config.hud_x = Some(wrc.left);
+                        st.config.hud_y = Some(wrc.top);
+                        let dir = st.data_dir.clone();
+                        save_config_local(&mut st.config, &dir);
+                        st.logs.log_daemon(&format!("HUD_MOVED x={} y={}", wrc.left, wrc.top));
+                    }
+                }
+                return LRESULT(0);
+            }
+
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            match hit_hud_button(x, y, rc) {
+                3 => {
+                    let tray_raw = TRAY_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
+                    if tray_raw != 0 {
+                        show_tray_context_menu(HWND(tray_raw as *mut core::ffi::c_void));
+                    }
+                }
+                0 => {
+                    let tray_raw = TRAY_HWND_GLOBAL.lock().map(|g| *g).unwrap_or(0);
+                    if tray_raw != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(tray_raw as *mut core::ffi::c_void),
+                                WM_COMMAND,
+                                WPARAM(CMD_STATS),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+                1 => {
+                    let badges = TRAY_STATE.lock().ok().and_then(|g| g.clone()).and_then(|state| {
+                        state.lock().ok().map(|mut st| {
+                            st.config.language_mode = match st.config.language_mode.as_str() {
+                                "hinglish_auto" => "en",
+                                "en" => "hi",
+                                "hi" => "auto_utterance",
+                                _ => "hinglish_auto",
+                            }
+                            .into();
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                            st.logs.log_daemon(&format!(
+                                "HUD_CLICK target=lang_mode next={}",
+                                st.config.language_mode
+                            ));
+                            (st.config.language_mode.clone(), st.config.hindi_script.clone())
+                        })
+                    });
+                    if let Some((lang, script)) = badges {
+                        current_hud().sync_badges(&lang, &script, 0);
+                    }
+                }
+                2 => {
+                    let badges = TRAY_STATE.lock().ok().and_then(|g| g.clone()).and_then(|state| {
+                        state.lock().ok().map(|mut st| {
+                            st.config.hindi_script = if st.config.hindi_script == "devanagari" {
+                                "latin"
+                            } else {
+                                "devanagari"
+                            }
+                            .into();
+                            let dir = st.data_dir.clone();
+                            save_config_local(&mut st.config, &dir);
+                            st.logs.log_daemon(&format!(
+                                "HUD_CLICK target=hindi_script next={}",
+                                st.config.hindi_script
+                            ));
+                            (st.config.language_mode.clone(), st.config.hindi_script.clone())
+                        })
+                    });
+                    if let Some((lang, script)) = badges {
+                        current_hud().sync_badges(&lang, &script, 0);
+                    }
+                }
+                _ => {}
+            }
+            return LRESULT(0);
+        }
+        WM_PAINT => {
+            // Sub-pixel anti-aliased DIBSection glass renderer + zero AppState lock = 0% flicker, 0% deadlock
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            let w = (rc.right - rc.left).max(1);
+            let h = (rc.bottom - rc.top).max(1);
+
+            let (text, accent, meter, bars, pulse, caption, lang_lbl, script_lbl, last_ms) =
+                HUD_VISUAL
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref().map(|v| {
+                            (
+                                v.text.clone(),
+                                v.accent_bgr,
+                                v.meter,
+                                v.smooth_bars,
+                                v.pulse_phase,
+                                v.caption.clone(),
+                                v.lang_badge,
+                                v.script_badge,
+                                v.last_infer_ms,
+                            )
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            "LocalWhisper Ready  ·  Win+D".into(),
+                            COLOR_EMERALD,
+                            -1.0,
+                            [0.0; 7],
+                            0.0,
+                            String::new(),
+                            "Hinglish",
+                            "Latin",
+                            0,
+                        )
+                    });
+            let hover_btn = HUD_HOVER_BTN.load(Ordering::Relaxed);
+            let accent_rgb = Rgba::from_bgr_u32(accent, 255);
+
+            if let Some(mut c) = GlassCanvas::new(hdc, w, h) {
+                // Deep Apple obsidian glass vertical gradient (no harsh horizontal seam)
+                c.fill_vertical_gradient(Rgba::rgb(22, 25, 34), Rgba::rgb(11, 13, 19));
+
+                // Soft atmospheric ambient tint behind status orb
+                let cy = h as f32 * 0.5;
+                if is_caption_win {
+                    c.fill_radial_glow(36.0, cy, 56.0, accent_rgb.with_alpha(32));
+                } else {
+                    c.fill_radial_glow(34.0, cy, 58.0, accent_rgb.with_alpha(46));
+                    c.fill_radial_glow(w as f32 - 90.0, 4.0, 140.0, Rgba::new(148, 163, 184, 16));
+                }
+
+                // Delicate top specular glass reflection + whisper-thin 1px rim
+                c.draw_hline(14, w - 14, 1, Rgba::new(255, 255, 255, 26));
+                c.stroke_rounded_rect(
+                    0.5,
+                    0.5,
+                    (w - 1) as f32,
+                    (h - 1) as f32,
+                    8.0,
+                    1.0,
+                    accent_rgb.with_alpha(108),
+                );
+
+                let f_status = make_ui_font(13, FW_SEMIBOLD.0 as i32);
+                let f_pill = make_ui_font(11, FW_SEMIBOLD.0 as i32);
+                let f_cap = make_ui_font(14, FW_NORMAL.0 as i32);
+
+                if is_caption_win {
+                    c.draw_text(
+                        &caption,
+                        RECT { left: 18, top: 4, right: w - 18, bottom: h - 4 },
+                        f_cap,
+                        Rgba::rgb(245, 247, 252),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                } else {
+                    // Subtle 6-dot translucent drag handle on the far left
+                    let grip_col = Rgba::new(255, 255, 255, 58);
+                    for gx in [12.5f32, 17.5f32] {
+                        for gy in [cy - 5.0, cy, cy + 5.0] {
+                            c.fill_circle(gx, gy, 1.15, grip_col);
+                        }
+                    }
+
+                    // Breathing glowing status orb (anti-aliased SDF halo + core)
+                    let breathe = if meter >= 0.0 {
+                        0.75 + 0.25 * pulse.sin()
+                    } else {
+                        0.65
+                    };
+                    c.fill_radial_glow(
+                        31.0,
+                        cy,
+                        12.0 + breathe * 4.0,
+                        accent_rgb.with_alpha((90.0 * breathe) as u8),
+                    );
+                    c.fill_circle(31.0, cy, 4.6, accent_rgb);
+                    c.fill_circle(29.8, cy - 1.2, 1.4, Rgba::new(255, 255, 255, 115));
+
+                    // Crisp primary status text
+                    c.draw_text(
+                        &text,
+                        RECT { left: 45, top: 0, right: w - 368, bottom: h },
+                        f_status,
+                        Rgba::rgb(245, 247, 252),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+
+                    // Fluid 7-bar Siri-style anti-aliased waveform
+                    if meter >= 0.0 {
+                        let mx = (w - 356) as f32;
+                        for (i, level) in bars.iter().enumerate() {
+                            let bh = (4.5 + level * 19.5).clamp(4.5, 24.0);
+                            let bx = mx + (i as f32) * 6.0;
+                            let bar_alpha = (165.0 + level * 90.0).clamp(165.0, 255.0) as u8;
+                            c.fill_rounded_rect(
+                                bx,
+                                cy - bh * 0.5,
+                                3.0,
+                                bh,
+                                1.5,
+                                accent_rgb.with_alpha(bar_alpha),
+                            );
+                        }
+                    }
+
+                    // 4 refined Apple translucent capsule pills on the right
+                    let (stats_rc, lang_rc, script_rc, menu_rc) = hud_button_rects(rc);
+
+                    // 0: Offline / Latency emerald glass capsule
+                    let stats_bg = if hover_btn == 0 {
+                        Rgba::new(16, 185, 129, 54)
+                    } else {
+                        Rgba::new(16, 185, 129, 30)
+                    };
+                    let stats_rim = if hover_btn == 0 {
+                        Rgba::new(52, 211, 153, 175)
+                    } else {
+                        Rgba::new(52, 211, 153, 95)
+                    };
+                    c.fill_rounded_rect(
+                        stats_rc.left as f32,
+                        stats_rc.top as f32,
+                        (stats_rc.right - stats_rc.left) as f32,
+                        (stats_rc.bottom - stats_rc.top) as f32,
+                        14.0,
+                        stats_bg,
+                    );
+                    c.stroke_rounded_rect(
+                        stats_rc.left as f32,
+                        stats_rc.top as f32,
+                        (stats_rc.right - stats_rc.left) as f32,
+                        (stats_rc.bottom - stats_rc.top) as f32,
+                        14.0,
+                        1.0,
+                        stats_rim,
+                    );
+                    let stats_lbl = if last_ms > 0 {
+                        format!("● {last_ms}ms")
+                    } else {
+                        "● Offline".to_string()
+                    };
+                    c.draw_text(
+                        &stats_lbl,
+                        stats_rc,
+                        f_pill,
+                        Rgba::rgb(110, 231, 183),
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+
+                    // 1..3: Language, Script, Menu frosted glass capsules
+                    for (idx, (r, lbl)) in [
+                        (lang_rc, lang_lbl),
+                        (script_rc, script_lbl),
+                        (menu_rc, "Menu ▾"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let hovered = hover_btn == (idx as i32 + 1);
+                        let bg = if hovered {
+                            Rgba::new(255, 255, 255, 34)
+                        } else {
+                            Rgba::new(255, 255, 255, 16)
+                        };
+                        let rim = if hovered {
+                            Rgba::new(255, 255, 255, 88)
+                        } else {
+                            Rgba::new(255, 255, 255, 34)
+                        };
+                        let rw = (r.right - r.left) as f32;
+                        let rh = (r.bottom - r.top) as f32;
+                        c.fill_rounded_rect(r.left as f32, r.top as f32, rw, rh, 14.0, bg);
+                        c.stroke_rounded_rect(r.left as f32, r.top as f32, rw, rh, 14.0, 1.0, rim);
+                        c.draw_text(
+                            lbl,
+                            r,
+                            f_pill,
+                            if hovered {
+                                Rgba::rgb(255, 255, 255)
+                            } else {
+                                Rgba::rgb(226, 232, 240)
+                            },
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
+                }
+
+                c.blit_to(hdc);
+                unsafe {
+                    let _ = DeleteObject(f_status);
+                    let _ = DeleteObject(f_pill);
+                    let _ = DeleteObject(f_cap);
+                }
+            }
+
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn hud_button_rects(rc: RECT) -> (RECT, RECT, RECT, RECT) {
+    let top = rc.top + 10;
+    let bottom = rc.bottom - 10;
+    let menu_btn = RECT { left: rc.right - 74, top, right: rc.right - 12, bottom };
+    let script_btn = RECT { left: rc.right - 134, top, right: rc.right - 80, bottom };
+    let lang_btn = RECT { left: rc.right - 208, top, right: rc.right - 140, bottom };
+    let stats_btn = RECT { left: rc.right - 302, top, right: rc.right - 214, bottom };
     (stats_btn, lang_btn, script_btn, menu_btn)
 }
 
