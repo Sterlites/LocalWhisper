@@ -2,12 +2,22 @@
 
 **Fast, private voice dictation for Windows — press `Win + D`, speak in English, Hindi, or Hinglish, and watch your words appear in any app. 100% offline, with zero accounts, zero API keys, and zero setup.**
 
+[![Latest Release](https://img.shields.io/github/v/release/Sterlites/LocalWhisper?color=38bdf8&label=release)](https://github.com/Sterlites/LocalWhisper/releases/latest)
+[![Total Downloads](https://img.shields.io/github/downloads/Sterlites/LocalWhisper/total?color=10b981&label=downloads)](https://github.com/Sterlites/LocalWhisper/releases)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-10b981.svg)](LICENSE)
 [![Platform: Windows 10/11 x64](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0f172a.svg)](#system-requirements)
 [![Runtime: 100% Offline](https://img.shields.io/badge/egress-0%20bytes-10b981.svg)](#privacy--security-guarantees)
 [![CI](https://github.com/Sterlites/LocalWhisper/actions/workflows/ci.yml/badge.svg)](https://github.com/Sterlites/LocalWhisper/actions/workflows/ci.yml)
 
 Open-sourced by **[Sterlites.com](https://sterlites.com)**. Everything — including all speech recognition models — lives inside one standalone `LocalWhisper.exe` that runs on your CPU in ~200 ms.
+
+<p align="center">
+  <img src="docs/assets/localwhisper-demo.gif" alt="LocalWhisper Windows glassmorphism offline voice dictation demo" width="100%" />
+</p>
+
+| Latency | Speed (RTF) | Memory | Binary Size | Network Egress |
+| :---: | :---: | :---: | :---: | :---: |
+| **~150–300 ms** | **0.06×–0.12×** | **~210 MB RAM** | **75 MB single EXE** | **0 bytes** |
 
 ---
 
@@ -113,3 +123,5 @@ The legacy C# / `.NET 8` launcher remains available under `src/` for reference.
 
 - **License:** [Apache License 2.0](LICENSE) · Built on [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr), [`TelegramMessenger/TinyASR`](https://huggingface.co/TelegramMessenger/TinyASR), YODAS v3, and Silero VAD ([`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).
 - **Code Signing Policy:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(pipeline pre-configured in [`.github/workflows/release.yml`](.github/workflows/release.yml); see [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md))*.
+
+> **Release Updates & Code Signing:** Star this repository to receive release notifications in your GitHub feed and help LocalWhisper meet [SignPath Foundation](https://signpath.org/)'s open-source adoption threshold for free Windows Authenticode code signing. Follow **[@Sterlites](https://github.com/Sterlites)** for upcoming local-first tools.
