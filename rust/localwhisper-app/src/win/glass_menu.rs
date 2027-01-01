@@ -1,24 +1,21 @@
 use crate::embedded;
+use crate::win::glass_canvas::{enable_win11_glass, make_ui_font, wide_z, GlassCanvas, Rgba};
 use crate::win::ui::{
     is_hud_pinned, COLOR_AMBER, COLOR_EMERALD, COLOR_PURPLE, COLOR_RED, COLOR_SKY,
     CMD_CHECK_UPDATE, CMD_COEXIST_CHECK, CMD_COPY_LAST_OUT, CMD_DIAG_OPEN_DIR, CMD_DIAG_OPEN_LOG,
-    CMD_DICTATE_NORMAL, CMD_DICTATE_PROMPT, CMD_EXIT, CMD_LANG_AUTO, CMD_LANG_EN,
-    CMD_LANG_HI, CMD_LANG_HINGLISH, CMD_LIVE_COMMIT, CMD_LIVE_OFF, CMD_LIVE_PREVIEW,
-    CMD_OPEN_CONFIG, CMD_PAUSE, CMD_PIN_HUD, CMD_RELOAD_CONFIG, CMD_SCRIPT_DEV,
-    CMD_SCRIPT_LATIN, CMD_STATS, CMD_TOGGLE_GHOST_PASTE, CMD_TOGGLE_WARM_MIC,
+    CMD_DICTATE_NORMAL, CMD_DICTATE_PROMPT, CMD_EXIT, CMD_LANG_AUTO, CMD_LANG_EN, CMD_LANG_HI,
+    CMD_LANG_HINGLISH, CMD_LIVE_COMMIT, CMD_LIVE_OFF, CMD_LIVE_PREVIEW, CMD_OPEN_CONFIG, CMD_PAUSE,
+    CMD_PIN_HUD, CMD_RELOAD_CONFIG, CMD_SCRIPT_DEV, CMD_SCRIPT_LATIN, CMD_STATS,
+    CMD_TOGGLE_GHOST_PASTE, CMD_TOGGLE_WARM_MIC,
 };
 use crate::win::AppState;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
-    FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode, SetTextColor,
-    SetWindowRgn, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HFONT,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    BeginPaint, DeleteObject, EndPaint, InvalidateRect, DT_CENTER, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -26,46 +23,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, PostMessageW, RegisterClassW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, HWND_TOPMOST, LWA_ALPHA, SPI_GETWORKAREA, SWP_NOACTIVATE, SW_HIDE,
-    SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_TOPMOST,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const MENU_W: i32 = 376;
-const MENU_H: i32 = 564;
+const MENU_H: i32 = 596;
 
 static MENU_HWND: Mutex<isize> = Mutex::new(0);
 static MENU_TRAY_HWND: Mutex<isize> = Mutex::new(0);
 static MENU_STATE: Mutex<Option<Arc<Mutex<AppState>>>> = Mutex::new(None);
 static MENU_HOVER_IDX: AtomicI32 = AtomicI32::new(-1);
-
-fn wide_z(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn make_font(height: i32, weight: i32) -> HFONT {
-    let face = wide_z("Segoe UI");
-    unsafe {
-        CreateFontW(
-            -height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-            PCWSTR(face.as_ptr()),
-        )
-    }
-}
 
 #[derive(Clone)]
 struct MenuSnapshot {
@@ -77,7 +48,6 @@ struct MenuSnapshot {
     live_mode: String,
     warm_mic: bool,
     ghost_paste: bool,
-    has_last_output: bool,
     hotkey_normal: String,
     hotkey_prompt: String,
 }
@@ -93,7 +63,6 @@ impl Default for MenuSnapshot {
             live_mode: "off".into(),
             warm_mic: true,
             ghost_paste: true,
-            has_last_output: false,
             hotkey_normal: "Win+D".into(),
             hotkey_prompt: "Win+Shift+D".into(),
         }
@@ -123,7 +92,6 @@ fn snapshot_state() -> MenuSnapshot {
         live_mode: st.config.asr.live_mode.clone(),
         warm_mic: st.config.audio.always_warm_mic,
         ghost_paste: st.config.delivery.use_ghost_paste,
-        has_last_output: !st.last_output.is_empty(),
         hotkey_normal: st.config.hotkey_normal.clone(),
         hotkey_prompt: st.config.hotkey_prompt.clone(),
     }
@@ -131,55 +99,56 @@ fn snapshot_state() -> MenuSnapshot {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ItemKind {
-    PrimaryAction,
+    HeroAction,
     Segment,
     ToggleRow,
-    UtilityBtn,
-    DangerBtn,
+    UtilityTile,
+    DangerTile,
+    UpdateBar,
 }
 
 struct MenuItemDef {
     rect: RECT,
     label: String,
+    sublabel: String,
     cmd: usize,
     active: bool,
-    accent_bgr: u32,
+    accent: Rgba,
     kind: ItemKind,
     close_on_click: bool,
 }
 
 fn build_menu_layout(snap: &MenuSnapshot) -> Vec<MenuItemDef> {
     let mut items = Vec::with_capacity(24);
-    let pad = 14;
-    let inner_w = MENU_W - pad * 2; // 328
+    let pad = 16;
+    let inner_w = MENU_W - pad * 2; // 344
+    let half_w = (inner_w - 10) / 2;
 
-    // 1. Primary Dictation Action Cards (y = 54..94)
-    let half_w = (inner_w - 8) / 2;
+    // 1. Primary Hero Action Cards (y = 64..114)
     items.push(MenuItemDef {
-        rect: RECT { left: pad, top: 54, right: pad + half_w, bottom: 92 },
-        label: if snap.recording {
-            format!("■ Stop ({})", snap.hotkey_normal)
-        } else {
-            format!("● Dictate ({})", snap.hotkey_normal)
-        },
+        rect: RECT { left: pad, top: 64, right: pad + half_w, bottom: 114 },
+        label: if snap.recording { "Stop Dictation".into() } else { "Start Dictation".into() },
+        sublabel: snap.hotkey_normal.clone(),
         cmd: CMD_DICTATE_NORMAL,
         active: snap.recording,
-        accent_bgr: if snap.recording { COLOR_RED } else { COLOR_EMERALD },
-        kind: ItemKind::PrimaryAction,
+        accent: Rgba::from_bgr_u32(if snap.recording { COLOR_RED } else { COLOR_EMERALD }, 255),
+        kind: ItemKind::HeroAction,
         close_on_click: true,
     });
     items.push(MenuItemDef {
-        rect: RECT { left: pad + half_w + 8, top: 54, right: MENU_W - pad, bottom: 92 },
-        label: format!("✦ Prompt ({})", snap.hotkey_prompt),
+        rect: RECT { left: pad + half_w + 10, top: 64, right: MENU_W - pad, bottom: 114 },
+        label: "Template Prompt".into(),
+        sublabel: snap.hotkey_prompt.clone(),
         cmd: CMD_DICTATE_PROMPT,
         active: false,
-        accent_bgr: COLOR_PURPLE,
-        kind: ItemKind::PrimaryAction,
+        accent: Rgba::from_bgr_u32(COLOR_PURPLE, 255),
+        kind: ItemKind::HeroAction,
         close_on_click: true,
     });
 
-    // 2. Language Mode 4-way segmented control (y = 120..150)
-    let seg4_w = (inner_w - 18) / 4;
+    // 2. Language Mode — recessed Apple segmented control (track y = 142..176)
+    let seg_pad = 3;
+    let seg4_w = (inner_w - seg_pad * 2) / 4;
     for (i, (lbl, mode, cmd)) in [
         ("Hinglish", "hinglish_auto", CMD_LANG_HINGLISH),
         ("English", "en", CMD_LANG_EN),
@@ -189,21 +158,22 @@ fn build_menu_layout(snap: &MenuSnapshot) -> Vec<MenuItemDef> {
     .iter()
     .enumerate()
     {
-        let x0 = pad + (i as i32) * (seg4_w + 6);
-        let x1 = if i == 3 { MENU_W - pad } else { x0 + seg4_w };
+        let x0 = pad + seg_pad + (i as i32) * seg4_w;
+        let x1 = if i == 3 { MENU_W - pad - seg_pad } else { x0 + seg4_w };
         items.push(MenuItemDef {
-            rect: RECT { left: x0, top: 120, right: x1, bottom: 150 },
+            rect: RECT { left: x0, top: 145, right: x1, bottom: 173 },
             label: (*lbl).into(),
+            sublabel: String::new(),
             cmd: *cmd,
             active: snap.lang_mode == *mode,
-            accent_bgr: COLOR_SKY,
+            accent: Rgba::from_bgr_u32(COLOR_SKY, 255),
             kind: ItemKind::Segment,
             close_on_click: false,
         });
     }
 
-    // 3. Hindi Output Script 2-way segmented control (y = 178..208)
-    let seg2_w = (inner_w - 8) / 2;
+    // 3. Hindi Output Script — recessed Apple segmented control (track y = 204..238)
+    let seg2_w = (inner_w - seg_pad * 2) / 2;
     for (i, (lbl, script, cmd)) in [
         ("Romanized (Latin)", "latin", CMD_SCRIPT_LATIN),
         ("Devanagari (हिन्दी)", "devanagari", CMD_SCRIPT_DEV),
@@ -211,98 +181,106 @@ fn build_menu_layout(snap: &MenuSnapshot) -> Vec<MenuItemDef> {
     .iter()
     .enumerate()
     {
-        let x0 = pad + (i as i32) * (seg2_w + 8);
-        let x1 = if i == 1 { MENU_W - pad } else { x0 + seg2_w };
+        let x0 = pad + seg_pad + (i as i32) * seg2_w;
+        let x1 = if i == 1 { MENU_W - pad - seg_pad } else { x0 + seg2_w };
         items.push(MenuItemDef {
-            rect: RECT { left: x0, top: 178, right: x1, bottom: 208 },
+            rect: RECT { left: x0, top: 207, right: x1, bottom: 235 },
             label: (*lbl).into(),
+            sublabel: String::new(),
             cmd: *cmd,
             active: snap.hindi_script == *script,
-            accent_bgr: COLOR_EMERALD,
+            accent: Rgba::from_bgr_u32(COLOR_EMERALD, 255),
             kind: ItemKind::Segment,
             close_on_click: false,
         });
     }
 
-    // 4. Live Streaming 3-way segmented control (y = 236..266)
-    let seg3_w = (inner_w - 12) / 3;
+    // 4. Live Streaming — recessed Apple segmented control (track y = 266..300)
+    let seg3_w = (inner_w - seg_pad * 2) / 3;
     for (i, (lbl, mode, cmd)) in [
-        ("Off (Final)", "off", CMD_LIVE_OFF),
+        ("Off", "off", CMD_LIVE_OFF),
         ("HUD Preview", "preview", CMD_LIVE_PREVIEW),
         ("Live Type", "commit_type", CMD_LIVE_COMMIT),
     ]
     .iter()
     .enumerate()
     {
-        let x0 = pad + (i as i32) * (seg3_w + 6);
-        let x1 = if i == 2 { MENU_W - pad } else { x0 + seg3_w };
+        let x0 = pad + seg_pad + (i as i32) * seg3_w;
+        let x1 = if i == 2 { MENU_W - pad - seg_pad } else { x0 + seg3_w };
         items.push(MenuItemDef {
-            rect: RECT { left: x0, top: 236, right: x1, bottom: 266 },
+            rect: RECT { left: x0, top: 269, right: x1, bottom: 297 },
             label: (*lbl).into(),
+            sublabel: String::new(),
             cmd: *cmd,
             active: snap.live_mode == *mode,
-            accent_bgr: COLOR_PURPLE,
+            accent: Rgba::from_bgr_u32(COLOR_PURPLE, 255),
             kind: ItemKind::Segment,
             close_on_click: false,
         });
     }
 
-    // 5. Quick Toggle Rows (y = 294..402, 4 rows of 26px + 2px gap)
+    // 5. Unified macOS Preferences Card (card y = 328..444, 4 rows of 29px)
     let toggles = [
-        ("Pin Floating HUD (Always Visible)", CMD_PIN_HUD, snap.pinned, COLOR_EMERALD),
-        ("Always-Warm Mic (350ms Pre-roll)", CMD_TOGGLE_WARM_MIC, snap.warm_mic, COLOR_EMERALD),
+        ("Pin Floating HUD", CMD_PIN_HUD, snap.pinned, COLOR_EMERALD),
+        ("Always-Warm Mic (350ms)", CMD_TOGGLE_WARM_MIC, snap.warm_mic, COLOR_EMERALD),
         ("Instant Ghost Paste (Ctrl+V)", CMD_TOGGLE_GHOST_PASTE, snap.ghost_paste, COLOR_SKY),
         ("Pause Global Hotkeys", CMD_PAUSE, snap.paused, COLOR_AMBER),
     ];
     for (i, (lbl, cmd, active, accent)) in toggles.iter().enumerate() {
-        let y0 = 294 + (i as i32) * 28;
+        let y0 = 328 + (i as i32) * 29;
         items.push(MenuItemDef {
-            rect: RECT { left: pad, top: y0, right: MENU_W - pad, bottom: y0 + 25 },
+            rect: RECT { left: pad, top: y0, right: MENU_W - pad, bottom: y0 + 29 },
             label: (*lbl).into(),
+            sublabel: String::new(),
             cmd: *cmd,
             active: *active,
-            accent_bgr: *accent,
+            accent: Rgba::from_bgr_u32(*accent, 255),
             kind: ItemKind::ToggleRow,
             close_on_click: false,
         });
     }
 
-    // 6. Utilities & Diagnostics 2-column grid (y = 414..516)
+    // 6. Clean 2-column Utilities Grid (y = 456..546, 4 rows of 22px + 4px gap)
     let grid: [(&str, usize, ItemKind); 8] = [
-        ("Copy Last Output", CMD_COPY_LAST_OUT, ItemKind::UtilityBtn),
-        ("Offline Stats & Privacy", CMD_STATS, ItemKind::UtilityBtn),
-        ("Open daemon.log", CMD_DIAG_OPEN_LOG, ItemKind::UtilityBtn),
-        ("Open Data Folder", CMD_DIAG_OPEN_DIR, ItemKind::UtilityBtn),
-        ("Edit config.local.json", CMD_OPEN_CONFIG, ItemKind::UtilityBtn),
-        ("Reload Config", CMD_RELOAD_CONFIG, ItemKind::UtilityBtn),
-        ("Check GroqWhisper", CMD_COEXIST_CHECK, ItemKind::UtilityBtn),
-        ("Exit LocalWhisper", CMD_EXIT, ItemKind::DangerBtn),
+        ("Copy Last Output", CMD_COPY_LAST_OUT, ItemKind::UtilityTile),
+        ("Offline Stats & Privacy", CMD_STATS, ItemKind::UtilityTile),
+        ("Open daemon.log", CMD_DIAG_OPEN_LOG, ItemKind::UtilityTile),
+        ("Open Data Folder", CMD_DIAG_OPEN_DIR, ItemKind::UtilityTile),
+        ("Edit config.local.json", CMD_OPEN_CONFIG, ItemKind::UtilityTile),
+        ("Reload Config", CMD_RELOAD_CONFIG, ItemKind::UtilityTile),
+        ("Check GroqWhisper", CMD_COEXIST_CHECK, ItemKind::UtilityTile),
+        ("Exit LocalWhisper", CMD_EXIT, ItemKind::DangerTile),
     ];
     for (idx, (lbl, cmd, kind)) in grid.iter().enumerate() {
         let row = (idx / 2) as i32;
         let col = (idx % 2) as i32;
-        let x0 = pad + col * (half_w + 8);
+        let x0 = pad + col * (half_w + 10);
         let x1 = if col == 1 { MENU_W - pad } else { x0 + half_w };
-        let y0 = 414 + row * 26;
+        let y0 = 456 + row * 24;
         items.push(MenuItemDef {
-            rect: RECT { left: x0, top: y0, right: x1, bottom: y0 + 23 },
+            rect: RECT { left: x0, top: y0, right: x1, bottom: y0 + 21 },
             label: (*lbl).into(),
+            sublabel: String::new(),
             cmd: *cmd,
             active: false,
-            accent_bgr: if *kind == ItemKind::DangerBtn { COLOR_RED } else { COLOR_SKY },
+            accent: Rgba::from_bgr_u32(
+                if *kind == ItemKind::DangerTile { COLOR_RED } else { COLOR_SKY },
+                255,
+            ),
             kind: *kind,
             close_on_click: true,
         });
     }
 
-    // 7. SoTA One-Click Verified Self-Updater bar (y = 522..552)
+    // 7. Bottom Verified Updater Capsule (y = 556..584)
     items.push(MenuItemDef {
-        rect: RECT { left: pad, top: 522, right: MENU_W - pad, bottom: 552 },
-        label: "↻ Check & Update to Latest (SHA-256 Verified)".into(),
+        rect: RECT { left: pad, top: 556, right: MENU_W - pad, bottom: 584 },
+        label: "Check & Update to Latest Release".into(),
+        sublabel: "SHA-256".into(),
         cmd: CMD_CHECK_UPDATE,
         active: false,
-        accent_bgr: COLOR_EMERALD,
-        kind: ItemKind::PrimaryAction,
+        accent: Rgba::from_bgr_u32(COLOR_EMERALD, 255),
+        kind: ItemKind::UpdateBar,
         close_on_click: true,
     });
 
@@ -332,7 +310,7 @@ fn ensure_menu_window() -> HWND {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             PCWSTR(cls.as_ptr()),
-            PCWSTR(wide_z("LocalWhisper Menu").as_ptr()),
+            PCWSTR(wide_z("LocalWhisper Control Center").as_ptr()),
             WS_POPUP,
             0,
             0,
@@ -346,11 +324,8 @@ fn ensure_menu_window() -> HWND {
     }
     .unwrap_or_default();
 
-    unsafe {
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 242, LWA_ALPHA);
-        let rgn = CreateRoundRectRgn(0, 0, MENU_W + 1, MENU_H + 1, 20, 20);
-        let _ = SetWindowRgn(hwnd, rgn, true);
-    }
+    // Native Windows 11 rounded corners + elevation shadow + Acrylic glass blur
+    enable_win11_glass(hwnd, 244);
 
     if let Ok(mut g) = MENU_HWND.lock() {
         *g = hwnd.0 as isize;
@@ -384,15 +359,14 @@ pub fn show_glass_menu(tray_hwnd: HWND, state: Arc<Mutex<AppState>>) {
         );
     }
 
-    // Smart placement near cursor (opens upward from taskbar or downward from top HUD)
     let mut x = pt.x - MENU_W / 2;
-    let mut y = if pt.y + MENU_H + 12 <= wa.bottom {
-        pt.y + 10
+    let mut y = if pt.y + MENU_H + 14 <= wa.bottom {
+        pt.y + 12
     } else {
-        pt.y - MENU_H - 10
+        pt.y - MENU_H - 12
     };
-    x = x.clamp(wa.left + 8, (wa.right - MENU_W - 8).max(wa.left + 8));
-    y = y.clamp(wa.top + 8, (wa.bottom - MENU_H - 8).max(wa.top + 8));
+    x = x.clamp(wa.left + 10, (wa.right - MENU_W - 10).max(wa.left + 10));
+    y = y.clamp(wa.top + 10, (wa.bottom - MENU_H - 10).max(wa.top + 10));
 
     unsafe {
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, MENU_W, MENU_H, SWP_NOACTIVATE);
@@ -506,10 +480,9 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                         }
                     }
                     if !it.close_on_click {
-                        // Brief repaint on next message cycle after tray_wnd_proc handles WM_COMMAND
                         let menu_raw = hwnd.0 as usize;
                         std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(35));
+                            std::thread::sleep(std::time::Duration::from_millis(30));
                             unsafe {
                                 let _ = InvalidateRect(
                                     HWND(menu_raw as *mut core::ffi::c_void),
@@ -538,211 +511,302 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             let items = build_menu_layout(&snap);
             let hover_idx = MENU_HOVER_IDX.load(Ordering::Relaxed);
 
-            unsafe {
-                // Off-screen double buffer for 0% flicker
-                let mem_dc = CreateCompatibleDC(hdc);
-                let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-                let old_bmp = SelectObject(mem_dc, mem_bmp);
+            if let Some(mut cv) = GlassCanvas::new(hdc, w, h) {
+                // 1. Deep Apple-grade frosted obsidian vertical gradient + subtle ambient glows
+                cv.fill_vertical_gradient(Rgba::rgb(20, 25, 36), Rgba::rgb(11, 14, 21));
+                cv.fill_radial_glow(64.0, 24.0, 150.0, Rgba::new(56, 189, 248, 22));
+                cv.fill_radial_glow(w as f32 - 58.0, 24.0, 120.0, Rgba::new(16, 185, 129, 20));
 
-                // Frosted obsidian glass base
-                let bg_brush = CreateSolidBrush(COLORREF(0x001E1510)); // RGB(16, 21, 30)
-                FillRect(mem_dc, &rc, bg_brush);
+                // Subtle 1px inner glass specular border
+                cv.stroke_rounded_rect(
+                    0.5,
+                    0.5,
+                    w as f32 - 1.0,
+                    h as f32 - 1.0,
+                    10.0,
+                    1.0,
+                    Rgba::new(255, 255, 255, 26),
+                );
+                cv.draw_hline(12, w - 12, 1, Rgba::new(255, 255, 255, 38));
 
-                // Subtle top glass sheen band
-                let sheen_rc = RECT { left: 0, top: 0, right: w, bottom: 48 };
-                let sheen_brush = CreateSolidBrush(COLORREF(0x00281D16)); // RGB(22, 29, 40)
-                FillRect(mem_dc, &sheen_rc, sheen_brush);
+                // Fonts
+                let f_title = make_ui_font(16, FW_SEMIBOLD.0 as i32);
+                let f_sub = make_ui_font(11, FW_NORMAL.0 as i32);
+                let f_sec = make_ui_font(10, FW_SEMIBOLD.0 as i32);
+                let f_hero = make_ui_font(13, FW_SEMIBOLD.0 as i32);
+                let f_seg = make_ui_font(12, FW_MEDIUM.0 as i32);
+                let f_seg_active = make_ui_font(12, FW_SEMIBOLD.0 as i32);
+                let f_row = make_ui_font(12, FW_NORMAL.0 as i32);
 
-                // Outer frosted glass border
-                let border_pen = CreatePen(PS_SOLID, 1, COLORREF(0x005C4B3E)); // RGB(62, 75, 92)
-                let old_pen = SelectObject(mem_dc, border_pen);
-                let old_brush = SelectObject(mem_dc, bg_brush);
-                let _ = RoundRect(mem_dc, 0, 0, w - 1, h - 1, 20, 20);
-                // Re-fill header sheen inside border
-                let inner_sheen = RECT { left: 2, top: 2, right: w - 2, bottom: 46 };
-                FillRect(mem_dc, &inner_sheen, sheen_brush);
+                // 2. Header: Title + Version/Build + Emerald "0 B External" capsule
+                cv.draw_text(
+                    "LocalWhisper",
+                    RECT { left: 16, top: 10, right: 230, bottom: 32 },
+                    f_title,
+                    Rgba::rgb(248, 250, 252),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                cv.draw_text(
+                    &embedded::version_build_label(),
+                    RECT { left: 16, top: 32, right: 242, bottom: 48 },
+                    f_sub,
+                    Rgba::rgb(138, 150, 170),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
 
-                // Subtle top specular highlight line
-                let spec_pen = CreatePen(PS_SOLID, 1, COLORREF(0x007A6552));
-                SelectObject(mem_dc, spec_pen);
-                let _ = MoveToEx(mem_dc, 16, 1, None);
-                let _ = LineTo(mem_dc, w - 16, 1);
+                // Right-aligned emerald frosted capsule
+                let bx = (w - 118) as f32;
+                cv.fill_rounded_rect(bx, 16.0, 102.0, 24.0, 12.0, Rgba::new(16, 185, 129, 34));
+                cv.stroke_rounded_rect(bx, 16.0, 102.0, 24.0, 12.0, 1.0, Rgba::new(52, 211, 153, 90));
+                cv.fill_circle(bx + 12.0, 28.0, 3.2, Rgba::rgb(52, 211, 153));
+                cv.draw_text(
+                    "0 B External",
+                    RECT { left: w - 102, top: 16, right: w - 20, bottom: 40 },
+                    f_sub,
+                    Rgba::rgb(110, 231, 183),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
 
-                SetBkMode(mem_dc, TRANSPARENT);
+                // Subtle header divider
+                cv.draw_hline(16, w - 16, 54, Rgba::new(255, 255, 255, 16));
 
-                let f_title = make_font(15, FW_SEMIBOLD.0 as i32);
-                let f_sec = make_font(11, FW_SEMIBOLD.0 as i32);
-                let f_btn = make_font(13, FW_SEMIBOLD.0 as i32);
-                let f_small = make_font(12, FW_NORMAL.0 as i32);
-                let old_font = SelectObject(mem_dc, f_title);
-
-                // Header title + version & build number subtitle
-                SetTextColor(mem_dc, COLORREF(0x00FAF5F2));
-                let mut h_rc = RECT { left: 16, top: 6, right: 224, bottom: 26 };
-                let mut title_w = wide_z("LocalWhisper");
-                DrawTextW(mem_dc, &mut title_w, &mut h_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-                SelectObject(mem_dc, f_sec);
-                SetTextColor(mem_dc, COLORREF(0x00B8A594));
-                let mut sub_rc = RECT { left: 16, top: 26, right: 228, bottom: 42 };
-                let mut sub_w = wide_z(&embedded::version_build_label());
-                DrawTextW(mem_dc, &mut sub_w, &mut sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-                // Right-aligned emerald "0 B External" glass pill
-                let badge_brush = CreateSolidBrush(COLORREF(0x00243514));
-                let badge_pen = CreatePen(PS_SOLID, 1, COLORREF(COLOR_EMERALD));
-                SelectObject(mem_dc, badge_brush);
-                SelectObject(mem_dc, badge_pen);
-                let _ = RoundRect(mem_dc, w - 122, 13, w - 14, 35, 11, 11);
-                SelectObject(mem_dc, f_sec);
-                SetTextColor(mem_dc, COLORREF(0x0099D334));
-                let mut b_rc = RECT { left: w - 122, top: 13, right: w - 14, bottom: 35 };
-                let mut b_w = wide_z("● 0 B External");
-                DrawTextW(mem_dc, &mut b_w, &mut b_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-                // Section headings
-                SelectObject(mem_dc, f_sec);
-                SetTextColor(mem_dc, COLORREF(0x00A89382)); // Muted slate
+                // 3. Section Labels + Recessed Apple Segmented Control Tracks
                 for (y, title) in [
-                    (101, "LANGUAGE MODE"),
-                    (159, "HINDI OUTPUT SCRIPT"),
-                    (217, "LIVE STREAMING"),
-                    (275, "QUICK CONTROLS"),
+                    (124, "LANGUAGE MODE"),
+                    (186, "HINDI OUTPUT SCRIPT"),
+                    (248, "LIVE STREAMING"),
+                    (310, "PREFERENCES"),
                 ] {
-                    let mut s_rc = RECT { left: 16, top: y, right: w - 16, bottom: y + 16 };
-                    let mut sw = wide_z(title);
-                    DrawTextW(mem_dc, &mut sw, &mut s_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    cv.draw_text(
+                        title,
+                        RECT { left: 18, top: y, right: w - 16, bottom: y + 14 },
+                        f_sec,
+                        Rgba::rgb(122, 134, 154),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
                 }
 
-                // Render interactive items
+                // Recessed dark tracks for the 3 segmented controls
+                for track_y in [142.0f32, 204.0, 266.0] {
+                    cv.fill_rounded_rect(16.0, track_y, (w - 32) as f32, 34.0, 10.0, Rgba::new(6, 8, 13, 185));
+                    cv.stroke_rounded_rect(16.0, track_y, (w - 32) as f32, 34.0, 10.0, 1.0, Rgba::new(255, 255, 255, 16));
+                }
+
+                // Unified frosted macOS Preferences Card (y = 328..444)
+                cv.fill_rounded_rect(16.0, 328.0, (w - 32) as f32, 116.0, 12.0, Rgba::new(255, 255, 255, 11));
+                cv.stroke_rounded_rect(16.0, 328.0, (w - 32) as f32, 116.0, 12.0, 1.0, Rgba::new(255, 255, 255, 20));
+                for div_y in [357, 386, 415] {
+                    cv.draw_hline(28, w - 28, div_y, Rgba::new(255, 255, 255, 14));
+                }
+
+                // 4. Render all interactive items with analytic anti-aliasing
                 for (idx, it) in items.iter().enumerate() {
                     let hovered = idx as i32 == hover_idx;
-                    let (fill_col, stroke_col, txt_col) = match it.kind {
-                        ItemKind::PrimaryAction => {
-                            if it.active {
-                                (0x00241C3A, it.accent_bgr, 0x00FAF5F2)
-                            } else if hovered {
-                                (0x00382B22, it.accent_bgr, 0x00FFFFFF)
-                            } else {
-                                (0x002A2018, 0x0058483C, 0x00FAF5F2)
-                            }
+                    let r = it.rect;
+                    let rx = r.left as f32;
+                    let ry = r.top as f32;
+                    let rw = (r.right - r.left) as f32;
+                    let rh = (r.bottom - r.top) as f32;
+
+                    match it.kind {
+                        ItemKind::HeroAction => {
+                            let top_a = if it.active { 78 } else if hovered { 54 } else { 32 };
+                            let bot_a = if it.active { 42 } else if hovered { 28 } else { 14 };
+                            cv.fill_rounded_rect_grad(
+                                rx,
+                                ry,
+                                rw,
+                                rh,
+                                12.0,
+                                it.accent.with_alpha(top_a),
+                                it.accent.with_alpha(bot_a),
+                            );
+                            cv.stroke_rounded_rect(
+                                rx,
+                                ry,
+                                rw,
+                                rh,
+                                12.0,
+                                1.0,
+                                it.accent.with_alpha(if it.active || hovered { 165 } else { 78 }),
+                            );
+                            // Glowing accent dot on the left of the hero tile
+                            cv.fill_circle(rx + 16.0, ry + 18.0, 4.0, it.accent);
+                            cv.draw_text(
+                                &it.label,
+                                RECT { left: r.left + 26, top: r.top + 8, right: r.right - 8, bottom: r.top + 28 },
+                                f_hero,
+                                Rgba::rgb(248, 250, 252),
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                            cv.draw_text(
+                                &it.sublabel,
+                                RECT { left: r.left + 26, top: r.top + 27, right: r.right - 8, bottom: r.bottom - 6 },
+                                f_sub,
+                                Rgba::rgb(164, 176, 196),
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
                         }
                         ItemKind::Segment => {
                             if it.active {
-                                (0x003A2E1E, it.accent_bgr, 0x00FFFFFF)
+                                // Elevated frosted-glass Apple thumb
+                                cv.fill_rounded_rect_grad(
+                                    rx,
+                                    ry,
+                                    rw,
+                                    rh,
+                                    8.0,
+                                    Rgba::new(255, 255, 255, 36),
+                                    Rgba::new(255, 255, 255, 20),
+                                );
+                                cv.stroke_rounded_rect(
+                                    rx,
+                                    ry,
+                                    rw,
+                                    rh,
+                                    8.0,
+                                    1.0,
+                                    it.accent.with_alpha(150),
+                                );
                             } else if hovered {
-                                (0x0030251C, 0x006A5A4D, 0x00FAF5F2)
-                            } else {
-                                (0x00241B14, 0x0044372E, 0x00C8B8AC)
+                                cv.fill_rounded_rect(rx, ry, rw, rh, 8.0, Rgba::new(255, 255, 255, 16));
                             }
+                            cv.draw_text(
+                                &it.label,
+                                r,
+                                if it.active { f_seg_active } else { f_seg },
+                                if it.active {
+                                    Rgba::rgb(255, 255, 255)
+                                } else if hovered {
+                                    Rgba::rgb(226, 232, 240)
+                                } else {
+                                    Rgba::rgb(148, 163, 184)
+                                },
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
                         }
                         ItemKind::ToggleRow => {
                             if hovered {
-                                (0x0030251C, 0x005C4B3E, 0x00FFFFFF)
-                            } else {
-                                (0x00221912, 0x00342A22, 0x00E8DCD4)
+                                cv.fill_rounded_rect(rx + 2.0, ry + 1.0, rw - 4.0, rh - 2.0, 8.0, Rgba::new(255, 255, 255, 14));
                             }
+                            cv.draw_text(
+                                &it.label,
+                                RECT { left: r.left + 12, top: r.top, right: r.right - 54, bottom: r.bottom },
+                                f_row,
+                                if hovered { Rgba::rgb(255, 255, 255) } else { Rgba::rgb(220, 228, 240) },
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+
+                            // Smooth anti-aliased iOS / macOS capsule toggle switch
+                            let sw_w = 34.0f32;
+                            let sw_h = 18.0f32;
+                            let sw_x = r.right as f32 - sw_w - 12.0;
+                            let sw_y = ry + (rh - sw_h) * 0.5;
+                            let track_col = if it.active {
+                                it.accent.with_alpha(235)
+                            } else {
+                                Rgba::new(255, 255, 255, 34)
+                            };
+                            cv.fill_rounded_rect(sw_x, sw_y, sw_w, sw_h, sw_h * 0.5, track_col);
+                            if !it.active {
+                                cv.stroke_rounded_rect(sw_x, sw_y, sw_w, sw_h, sw_h * 0.5, 1.0, Rgba::new(255, 255, 255, 32));
+                            }
+                            let knob_r = 7.0f32;
+                            let knob_cx = if it.active {
+                                sw_x + sw_w - knob_r - 2.0
+                            } else {
+                                sw_x + knob_r + 2.0
+                            };
+                            let knob_cy = sw_y + sw_h * 0.5;
+                            // Soft knob elevation shadow + crisp white knob
+                            cv.fill_circle(knob_cx, knob_cy + 1.0, knob_r + 0.5, Rgba::new(0, 0, 0, 90));
+                            cv.fill_circle(knob_cx, knob_cy, knob_r, Rgba::rgb(255, 255, 255));
                         }
-                        ItemKind::UtilityBtn => {
+                        ItemKind::UtilityTile => {
+                            let fill = if hovered {
+                                Rgba::new(255, 255, 255, 26)
+                            } else {
+                                Rgba::new(255, 255, 255, 10)
+                            };
+                            cv.fill_rounded_rect(rx, ry, rw, rh, 7.0, fill);
                             if hovered {
-                                (0x00342920, 0x006E5E50, 0x00FFFFFF)
-                            } else {
-                                (0x00251C15, 0x0042362D, 0x00D8CCC4)
+                                cv.stroke_rounded_rect(rx, ry, rw, rh, 7.0, 1.0, Rgba::new(255, 255, 255, 38));
                             }
+                            cv.draw_text(
+                                &it.label,
+                                r,
+                                f_sub,
+                                if hovered { Rgba::rgb(255, 255, 255) } else { Rgba::rgb(196, 206, 222) },
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
                         }
-                        ItemKind::DangerBtn => {
-                            if hovered {
-                                (0x00241E48, COLOR_RED, 0x00FFFFFF)
+                        ItemKind::DangerTile => {
+                            let fill = if hovered {
+                                Rgba::new(239, 68, 68, 64)
                             } else {
-                                (0x00201834, 0x003C3268, 0x008A8AFF)
-                            }
+                                Rgba::new(239, 68, 68, 28)
+                            };
+                            cv.fill_rounded_rect(rx, ry, rw, rh, 7.0, fill);
+                            cv.stroke_rounded_rect(
+                                rx,
+                                ry,
+                                rw,
+                                rh,
+                                7.0,
+                                1.0,
+                                Rgba::new(248, 113, 113, if hovered { 150 } else { 64 }),
+                            );
+                            cv.draw_text(
+                                &it.label,
+                                r,
+                                f_sub,
+                                if hovered { Rgba::rgb(255, 255, 255) } else { Rgba::rgb(252, 165, 165) },
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
                         }
-                    };
-
-                    let br = CreateSolidBrush(COLORREF(fill_col));
-                    let pn = CreatePen(PS_SOLID, 1, COLORREF(stroke_col));
-                    SelectObject(mem_dc, br);
-                    SelectObject(mem_dc, pn);
-                    let r = it.rect;
-                    let rad = if it.kind == ItemKind::PrimaryAction { 10 } else { 8 };
-                    let _ = RoundRect(mem_dc, r.left, r.top, r.right, r.bottom, rad, rad);
-
-                    SetTextColor(mem_dc, COLORREF(txt_col));
-                    if it.kind == ItemKind::ToggleRow {
-                        SelectObject(mem_dc, f_small);
-                        let mut tr = RECT {
-                            left: r.left + 10,
-                            top: r.top,
-                            right: r.right - 52,
-                            bottom: r.bottom,
-                        };
-                        let mut lw = wide_z(&it.label);
-                        DrawTextW(mem_dc, &mut lw, &mut tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-                        // Modern ON/OFF pill switch
-                        let sw_x0 = r.right - 40;
-                        let sw_y0 = r.top + 4;
-                        let sw_x1 = r.right - 8;
-                        let sw_y1 = r.bottom - 4;
-                        let sw_br = CreateSolidBrush(COLORREF(if it.active {
-                            it.accent_bgr
-                        } else {
-                            0x00443830
-                        }));
-                        let sw_pn = CreatePen(PS_SOLID, 1, COLORREF(if it.active {
-                            it.accent_bgr
-                        } else {
-                            0x00584B42
-                        }));
-                        SelectObject(mem_dc, sw_br);
-                        SelectObject(mem_dc, sw_pn);
-                        let _ = RoundRect(mem_dc, sw_x0, sw_y0, sw_x1, sw_y1, 14, 14);
-
-                        let knob_br = CreateSolidBrush(COLORREF(0x00FFFFFF));
-                        SelectObject(mem_dc, knob_br);
-                        let kx = if it.active { sw_x1 - 14 } else { sw_x0 + 2 };
-                        let _ = Ellipse(mem_dc, kx, sw_y0 + 2, kx + 12, sw_y1 - 2);
-                        let _ = DeleteObject(knob_br);
-                        let _ = DeleteObject(sw_pn);
-                        let _ = DeleteObject(sw_br);
-                    } else {
-                        SelectObject(
-                            mem_dc,
-                            if it.kind == ItemKind::UtilityBtn || it.kind == ItemKind::DangerBtn {
-                                f_small
-                            } else {
-                                f_btn
-                            },
-                        );
-                        let mut tr = r;
-                        let mut lw = wide_z(&it.label);
-                        DrawTextW(mem_dc, &mut lw, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        ItemKind::UpdateBar => {
+                            cv.fill_rounded_rect_grad(
+                                rx,
+                                ry,
+                                rw,
+                                rh,
+                                10.0,
+                                Rgba::new(16, 185, 129, if hovered { 72 } else { 40 }),
+                                Rgba::new(16, 185, 129, if hovered { 42 } else { 20 }),
+                            );
+                            cv.stroke_rounded_rect(
+                                rx,
+                                ry,
+                                rw,
+                                rh,
+                                10.0,
+                                1.0,
+                                Rgba::new(52, 211, 153, if hovered { 180 } else { 96 }),
+                            );
+                            cv.draw_text(
+                                &it.label,
+                                r,
+                                f_seg_active,
+                                Rgba::rgb(167, 243, 208),
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
                     }
-
-                    let _ = DeleteObject(pn);
-                    let _ = DeleteObject(br);
                 }
 
-                // Blit atomically to screen
-                let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                cv.blit_to(hdc);
 
-                // Clean up GDI objects
-                SelectObject(mem_dc, old_font);
-                SelectObject(mem_dc, old_pen);
-                SelectObject(mem_dc, old_brush);
-                SelectObject(mem_dc, old_bmp);
-                let _ = DeleteObject(f_title);
-                let _ = DeleteObject(f_sec);
-                let _ = DeleteObject(f_btn);
-                let _ = DeleteObject(f_small);
-                let _ = DeleteObject(badge_pen);
-                let _ = DeleteObject(badge_brush);
-                let _ = DeleteObject(spec_pen);
-                let _ = DeleteObject(border_pen);
-                let _ = DeleteObject(sheen_brush);
-                let _ = DeleteObject(bg_brush);
-                let _ = DeleteObject(mem_bmp);
-                let _ = DeleteDC(mem_dc);
+                unsafe {
+                    let _ = DeleteObject(f_title);
+                    let _ = DeleteObject(f_sub);
+                    let _ = DeleteObject(f_sec);
+                    let _ = DeleteObject(f_hero);
+                    let _ = DeleteObject(f_seg);
+                    let _ = DeleteObject(f_seg_active);
+                    let _ = DeleteObject(f_row);
+                }
+            }
+            unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }
             return LRESULT(0);
