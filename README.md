@@ -19,16 +19,31 @@ Open-sourced by **[Sterlites.com](https://sterlites.com)** — instant desktop-c
 - **Direct Download (Latest Release):** [`LocalWhisper.exe`](https://github.com/Sterlites/LocalWhisper/releases/latest/download/LocalWhisper.exe)
 - **SHA-256 Checksum:** [`LocalWhisper.exe.sha256`](https://github.com/Sterlites/LocalWhisper/releases/latest/download/LocalWhisper.exe.sha256)
 - **All Releases:** [GitHub Releases](https://github.com/Sterlites/LocalWhisper/releases)
-- **WinGet (Windows Package Manager):** `winget install Sterlites.LocalWhisper` *(manifest in [`packaging/winget/`](packaging/winget/manifests/s/Sterlites/LocalWhisper/0.6.0/), submitting to `microsoft/winget-pkgs`)*
+- **WinGet (Windows Package Manager):** `winget install Sterlites.LocalWhisper` *(pending review in [microsoft/winget-pkgs#524323](https://github.com/microsoft/winget-pkgs/pull/524323); future releases auto-publish via GitHub Actions)*
 
-Verify integrity in PowerShell before running:
+### Recommended Quick Install (PowerShell — No Browser Mark-of-the-Web)
+
+Until WinGet PR #524323 merges and SignPath Authenticode signing is active, installing via PowerShell avoids browser Mark-of-the-Web flags:
 
 ```powershell
-(Get-FileHash -Algorithm SHA256 .\LocalWhisper.exe).Hash.ToLowerInvariant()
-Get-Content .\LocalWhisper.exe.sha256
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\LocalWhisper" | Out-Null
+Invoke-WebRequest -Uri "https://github.com/Sterlites/LocalWhisper/releases/latest/download/LocalWhisper.exe" -OutFile "$env:LOCALAPPDATA\LocalWhisper\LocalWhisper.exe"
+Start-Process "$env:LOCALAPPDATA\LocalWhisper\LocalWhisper.exe"
 ```
 
-> **Windows SmartScreen Note:** Because the release binary is currently unsigned, Windows SmartScreen may display *"Windows protected your PC"* on first launch — click **More info → Run anyway**. On enterprise machines with strict **Smart App Control**, **AppLocker**, or **WDAC** policies that block unsigned executables, wait for a signed release or use the legacy `.NET` launcher below.
+Verify SHA-256 integrity (works on all Windows PowerShell / PowerShell 7 installations):
+
+```powershell
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$fs = [System.IO.File]::OpenRead("$env:LOCALAPPDATA\LocalWhisper\LocalWhisper.exe")
+try { ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToLowerInvariant() } finally { $fs.Dispose(); $sha.Dispose() }
+```
+
+> **Windows SmartScreen & Code Signing Status:** Because `LocalWhisper.exe` is currently unsigned, direct browser downloads may trigger Windows SmartScreen (*"Windows protected your PC"* → click **More info → Run anyway**) or strict Windows Defender ASR / Smart App Control / AppLocker blocks. Two permanent fixes are underway:
+> 1. **WinGet (`winget install Sterlites.LocalWhisper`):** Submitted in [microsoft/winget-pkgs#524323](https://github.com/microsoft/winget-pkgs/pull/524323) (under Microsoft validation & moderator review — typically 1–2 business days for a first-time package).
+> 2. **Authenticode Code Signing (SignPath Foundation):** CI signing pipeline is pre-configured in [`.github/workflows/release.yml`](.github/workflows/release.yml) and ready to activate once the open-source signing application is approved.
+>
+> **Built-In Self-Updater:** Once installed, click **Check & Update to Latest Release** in the tray panel for a live 5-step glassmorphism update with automatic SHA-256 verification and rollback protection.
 
 ---
 
