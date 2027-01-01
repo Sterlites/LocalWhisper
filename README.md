@@ -19,6 +19,7 @@ Open-sourced by **[Sterlites.com](https://sterlites.com)** — instant desktop-c
 - **Direct Download (Latest Release):** [`LocalWhisper.exe`](https://github.com/Sterlites/LocalWhisper/releases/latest/download/LocalWhisper.exe)
 - **SHA-256 Checksum:** [`LocalWhisper.exe.sha256`](https://github.com/Sterlites/LocalWhisper/releases/latest/download/LocalWhisper.exe.sha256)
 - **All Releases:** [GitHub Releases](https://github.com/Sterlites/LocalWhisper/releases)
+- **WinGet (Windows Package Manager):** `winget install Sterlites.LocalWhisper` *(manifest in [`packaging/winget/`](packaging/winget/manifests/s/Sterlites/LocalWhisper/0.6.0/), submitting to `microsoft/winget-pkgs`)*
 
 Verify integrity in PowerShell before running:
 
@@ -114,3 +115,9 @@ The original C# / `.NET 8` WinForms implementation remains intact under `src/` a
 ## License & Attribution
 
 Released under the **[Apache License 2.0](LICENSE)**. Built on [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) (pinned commit `c2e03f26442ab2e4b9e14c3919a85eede2f86d84`), [`TelegramMessenger/TinyASR`](https://huggingface.co/TelegramMessenger/TinyASR), YODAS v3, and Silero VAD. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+---
+
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(CI signing pipeline pre-configured in [`.github/workflows/release.yml`](.github/workflows/release.yml); see [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md) and [`docs/SIGNPATH_AND_WINGET_SETUP.md`](docs/SIGNPATH_AND_WINGET_SETUP.md))*.

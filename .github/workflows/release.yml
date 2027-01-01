@@ -119,7 +119,7 @@ jobs:
         run: |
           cargo build --release --target x86_64-pc-windows-msvc --bin LocalWhisper
 
-      - name: Verify zero non-OS DLL imports & generate SHA-256 checksum
+      - name: Verify zero non-OS DLL imports & stage unsigned artifact
         shell: pwsh
         run: |
           $exe = "rust/target/x86_64-pc-windows-msvc/release/LocalWhisper.exe"
@@ -135,6 +135,44 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item -Force $exe "dist/LocalWhisper.exe"
+
+      - name: Upload unsigned artifact for SignPath (when SignPath is configured)
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORG_ID != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: localwhisper-unsigned
+          path: dist/LocalWhisper.exe
+          retention-days: 1
+
+      - name: Sign LocalWhisper.exe via SignPath Foundation (opt-in when secrets configured)
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORG_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'localwhisper' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_SLUG || 'localwhisper-exe' }}
+          github-artifact-name: localwhisper-unsigned
+          wait-for-completion: true
+          output-artifact-directory: dist-signed
+
+      - name: Promote signed binary & verify Authenticode signature
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORG_ID != '' }}
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path dist-signed -Filter LocalWhisper.exe -Recurse | Select-Object -First 1
+          if (-not $signed) { throw "Signed LocalWhisper.exe not found in dist-signed/" }
+          Copy-Item -Force $signed.FullName "dist/LocalWhisper.exe"
+          $sig = Get-AuthenticodeSignature "dist/LocalWhisper.exe"
+          Write-Host "Authenticode status=$($sig.Status) signer=$($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') {
+            throw "Authenticode verification failed: $($sig.Status)"
+          }
+
+      - name: Generate final SHA-256 checksum
+        shell: pwsh
+        run: |
           $hash = (Get-FileHash -Algorithm SHA256 "dist/LocalWhisper.exe").Hash.ToLowerInvariant()
           "$hash  LocalWhisper.exe`n" | Set-Content -NoNewline -Encoding ASCII "dist/LocalWhisper.exe.sha256"
           Write-Host "Release artifact ready: dist/LocalWhisper.exe (sha256=$hash)"
@@ -156,3 +194,16 @@ jobs:
             dist/LocalWhisper.exe.sha256 `
             --title "LocalWhisper $env:RELEASE_TAG" `
             --generate-notes
+
+  winget-publish:
+    needs: [compute-version, build-and-publish]
+    if: ${{ needs.compute-version.outputs.should_release == 'true' && secrets.WINGET_GITHUB_TOKEN != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish updated manifest to microsoft/winget-pkgs
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: Sterlites.LocalWhisper
+          version: ${{ needs.compute-version.outputs.version }}
+          installers-regex: '^LocalWhisper\.exe$'
+          token: ${{ secrets.WINGET_GITHUB_TOKEN }}
