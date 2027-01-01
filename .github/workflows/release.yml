@@ -197,10 +197,11 @@ jobs:
 
   winget-publish:
     needs: [compute-version, build-and-publish]
-    if: ${{ needs.compute-version.outputs.should_release == 'true' && secrets.WINGET_GITHUB_TOKEN != '' }}
+    if: ${{ needs.compute-version.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Publish updated manifest to microsoft/winget-pkgs
+        if: ${{ secrets.WINGET_GITHUB_TOKEN != '' }}
         uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: Sterlites.LocalWhisper
